@@ -6,9 +6,7 @@ case "${1:-none}" in
   asan) build_dir=${BUILD_DIR:-build-asan}; sanitizer=ON ;;
   *) echo 'Использование: tests/run.sh [none|asan]' >&2; exit 2 ;;
 esac
-if [ -n "${CC:-}" ]; then
-  cmake -S . -B "$build_dir" "-DCMAKE_C_COMPILER=$CC"
-fi
-cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON "-DENABLE_SANITIZERS=$sanitizer"
+cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
+  "-DENABLE_SANITIZERS=$sanitizer" ${CC:+"-DCMAKE_C_COMPILER=$CC"}
 cmake --build "$build_dir" --parallel
 ctest --test-dir "$build_dir" --output-on-failure

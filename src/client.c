@@ -56,7 +56,7 @@ static bool Generate(Client *c, uint64_t now) {
 static int Reply(Client *c, const Message *m, const char *stream,
                  uint64_t now) {
   char line[160];
-  int n;
+  int n = 0;
   if (!c->request.epoch) {
     if (m->nonce != c->request.nonce ||
         (m->type != REJECT && m->type != WELCOME))
@@ -80,7 +80,6 @@ static int Reply(Client *c, const Message *m, const char *stream,
     if (!c->pending || m->type != expected || m->epoch != c->request.epoch ||
         m->session != c->request.session || m->request != c->request.request)
       return 0;
-    n = 0;
     if (m->type == RESULT)
       n = snprintf(line, sizeof(line),
                    "Прибытие: поток=%s запрос=%" PRIu64

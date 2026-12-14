@@ -152,13 +152,14 @@ def requests(stack, path):
             return ()
         if kind == b'ARRIVE' and fields[4] != b'1':
             return ()
-        return (data,)
+        return (data, data) if kind == b'ARRIVE' else (data,)
 
     relay = Relay(stack, session.address, fault)
     worker = session.start('client', 'worker', 'A', address=relay.address)
     stats = verify(session.server.finish(0), setup)
     assert stats['arrived'] == stats['passed'] == 1 and counts[b'ARRIVE'] >= 2
-    assert 'STOP причина=2' in worker.finish(0)
+    out = worker.finish(0)
+    assert out.count('Прибытие:') == 1 and 'STOP причина=2' in out
 
 
 def boundaries(stack, path):
@@ -188,7 +189,7 @@ def observer(stack, path):
             initial[int(fields[7])] = data
             if len(initial) == int(fields[8]):
                 dropped.add('snapshot')
-                return [initial[i] for i in sorted(initial, reverse=True) if i]
+                return [initial[i] for i in sorted(initial, reverse=True) if i] * 2
             return ()
         if kind == b'EVENT' and fields[4] == b'4':
             dropped.add('event')
@@ -289,6 +290,8 @@ def lifecycle(stack, path):
             out = job.finish(1 if blackout else 130)
             if not blackout:
                 assert out.count('STOP причина=3 сигнал=2') == 1
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reopened:
+            reopened.bind(session.address)
         if blackout:
             assert sum(counts.values()) >= 4
         else:
