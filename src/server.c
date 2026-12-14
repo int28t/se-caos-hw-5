@@ -149,6 +149,8 @@ static uint64_t WakeAt(const Server *s) {
     return s->epoch + STARTUP_TIMEOUT;
   const Model *m = &s->model;
   uint64_t next = m->now + m->tick - m->now % m->tick;
+  if (m->display < next)
+    next = m->display;
   for (unsigned i = 0; i < m->cfg.streamCount; ++i)
     if (m->flows[i].active.id && m->flows[i].leaveAt < next)
       next = m->flows[i].leaveAt;

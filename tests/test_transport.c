@@ -83,5 +83,10 @@ int main(void) {
         memcmp(packet.data, "reply", 5) == 0 &&
         NetSameAddress(&packet.peer, &server));
   CHECK(close(sender) == 0 && close(receiver) == 0);
+
+  CHECK(NetSignals() && raise(SIGTERM) == 0);
+  CHECK(NetNow(&now));
+  CHECK(NetWait(NULL, 0, now + 250 * NS) == -1 && errno == EINTR);
+  CHECK(raise(SIGINT) == 0 && interrupted == SIGTERM);
   return 0;
 }

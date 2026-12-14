@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from pathlib import Path
+import os
 import socket
 import subprocess
 import sys
@@ -24,21 +25,22 @@ def stop(proc):
 
 
 class Session:
-    def __init__(self, stack, build, directory, config):
+    def __init__(self, stack, build, directory, config, server_output=None):
         self.stack, self.build, self.directory = stack, build, directory
         self.config = config
         path = directory / 'input.conf'
         path.write_text(config)
         with bound_socket() as sock:
             self.address = sock.getsockname()
-        self.server = self.start('server', 'server', self.address, path)
+        self.server = self.start('server', 'server', self.address, path, server_output)
 
-    def start(self, role, name, address, argument):
+    def start(self, role, name, address, argument, output_fd=None):
         output = self.directory / f'{name}.out'
         errors = self.directory / f'{name}.err'
         with output.open('wb') as stdout, errors.open('wb') as stderr:
             proc = subprocess.Popen([str(self.build / f'crossroad_{role}'), address[0],
-                                     str(address[1]), str(argument)], stdout=stdout,
+                                     str(address[1]), str(argument)],
+                                    stdout=stdout if output_fd is None else output_fd,
                                     stderr=stderr)
         self.stack.callback(stop, proc)
         return proc, output, errors
@@ -153,7 +155,78 @@ phase cars A
         assert finish(client, 143).count('Прибытие: поток=A ') == 1
 
 
+def register(peer, address):
+    deadline = time.monotonic() + 4
+    peer.settimeout(0.1)
+    while time.monotonic() < deadline:
+        peer.sendto(b'CR1 HELLO 1 A', address)
+        try:
+            data, source = peer.recvfrom(1024)
+        except socket.timeout:
+            continue
+        assert source == address and data.startswith(b'CR1 WELCOME 1 '), data
+        return
+    raise AssertionError('Нет WELCOME')
+
+
+def boundaries(stack, build, directory):
+    config = '''tick_ms 1000
+delay_ms 15
+ticks 0
+target 0
+stream A car north straight 2 1 0
+phase cars A
+'''
+    display = directory / 'display'
+    display.mkdir()
+    session = Session(stack, build, display, config)
+    with bound_socket() as peer:
+        register(peer, session.address)
+        # После WELCOME не отправляем трафик. Записи должны идти по delay_ms.
+        observation_end = time.monotonic() + 0.25
+        while True:
+            remaining = observation_end - time.monotonic()
+            if remaining <= 0:
+                break
+            peer.settimeout(remaining)
+            try:
+                peer.recvfrom(1024)
+            except socket.timeout:
+                break
+        observed = session.server[1].read_text().count('Состояние:')
+        assert observed >= 3, observed
+    session.server[0].terminate()
+    assert verify(finish(session.server, 143), config)['arrived'] == 0
+
+    flood = directory / 'flood'
+    flood.mkdir()
+    config = config.replace('tick_ms 1000', 'tick_ms 20').replace('ticks 0', 'ticks 15')
+    session = Session(stack, build, flood, config)
+    with bound_socket() as peer:
+        register(peer, session.address)
+        deadline = time.monotonic() + 2
+        sent = 0
+        while time.monotonic() < deadline and session.server[0].poll() is None:
+            for _ in range(32):
+                peer.sendto(b'CR1 INVALID', session.address)
+                sent += 1
+        assert sent > 32 and session.server[0].poll() == 0, sent
+    assert session.check_log()['arrived'] == 0
+
+    broken = directory / 'broken'
+    broken.mkdir()
+    reader, writer = os.pipe()
+    with os.fdopen(reader, 'rb') as read_end, os.fdopen(writer, 'wb') as output:
+        session = Session(stack, build, broken, config, server_output=output)
+        with bound_socket() as peer:
+            register(peer, session.address)
+        read_end.close()
+        finish(session.server, 1)
+        assert 'Ошибка записи журнала в stdout' in session.server[2].read_text()
+        assert os.get_blocking(output.fileno())
+
+
 if __name__ == '__main__':
-    suite = {'scenarios': scenarios, 'requests': requests}[sys.argv[2]]
+    suite = {'scenarios': scenarios, 'requests': requests, 'boundaries': boundaries}[sys.argv[2]]
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         suite(stack, Path(sys.argv[1]), Path(directory))

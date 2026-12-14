@@ -3,18 +3,22 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 volatile sig_atomic_t interrupted;
 
-static void Signal(int number) { interrupted = number; }
+static void Signal(int number) {
+  if (!interrupted)
+    interrupted = number;
+}
 
 bool NetSignals(void) {
   struct sigaction action = {.sa_handler = Signal};
   if (sigemptyset(&action.sa_mask) < 0 ||
+      sigaddset(&action.sa_mask, SIGINT) < 0 ||
+      sigaddset(&action.sa_mask, SIGTERM) < 0 ||
       sigaction(SIGINT, &action, NULL) < 0 ||
       sigaction(SIGTERM, &action, NULL) < 0)
     return false;
@@ -111,12 +115,18 @@ bool NetNow(uint64_t *now) {
 
 int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
   for (;;) {
+    if (interrupted) {
+      errno = EINTR;
+      return -1;
+    }
     uint64_t now;
     if (!NetNow(&now))
       return -1;
     uint64_t left = deadline > now ? deadline - now : 0;
     uint64_t ms = left / NS + (left % NS != 0);
-    int result = poll(fds, count, ms > INT_MAX ? INT_MAX : (int)ms);
+    // Сигнал между проверкой флага и poll не должен оставить процесс ждать
+    // окончания длинного модельного такта или регистрации.
+    int result = poll(fds, count, ms > 100 ? 100 : (int)ms);
     if (result != 0 || !left)
       return result;
   }
