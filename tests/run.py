@@ -34,12 +34,14 @@ class Session:
             self.address = sock.getsockname()
         self.server = self.start('server', 'server', self.address, path, server_output)
 
-    def start(self, role, name, address, argument, output_fd=None):
+    def start(self, role, name, address, argument=None, output_fd=None):
         output = self.directory / f'{name}.out'
         errors = self.directory / f'{name}.err'
         with output.open('wb') as stdout, errors.open('wb') as stderr:
-            proc = subprocess.Popen([str(self.build / f'crossroad_{role}'), address[0],
-                                     str(address[1]), str(argument)],
+            command = [str(self.build / f'crossroad_{role}'), address[0], str(address[1])]
+            if argument is not None:
+                command.append(str(argument))
+            proc = subprocess.Popen(command,
                                     stdout=stdout if output_fd is None else output_fd,
                                     stderr=stderr)
         self.stack.callback(stop, proc)
@@ -226,7 +228,108 @@ phase cars A
         assert os.get_blocking(output.fileno())
 
 
+def observer_case(stack, build, directory, faults):
+    config = '''ticks 65
+tick_ms 20
+strategy fixed
+min_green 2
+max_green 4
+stream A car north straight 3 2 1000
+phase cars A
+'''
+    session = Session(stack, build, directory, config)
+    with bound_socket() as relay:
+        relay.settimeout(0.05)
+        view = session.start('observer', 'observer', relay.getsockname())
+        watcher = None
+        initial = {}
+        requests_seen = set()
+        initial_sent = retried = lost_event = False
+        worker = None
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            output = view[1].read_text()
+            if worker is None and 'SNAP_END 0\n' in output:
+                worker = session.client('worker', 'A')
+            if 'ИТОГО:' in output:
+                break
+            try:
+                data, address = relay.recvfrom(1024)
+            except socket.timeout:
+                continue
+            if address != session.address:
+                watcher = address
+                _, kind, _, number = data.split()
+                assert kind == b'WATCH', data
+                number = int(number)
+                requests_seen.add(number)
+                if faults and number == 1 and initial_sent and not retried:
+                    assert 'SNAP_BEGIN' not in output
+                    retried = True
+                if faults and number > 1:
+                    relay.sendto(initial[0], watcher)
+                relay.sendto(data, session.address)
+                continue
+            assert watcher is not None
+            fields = data.split(maxsplit=9)
+            if faults and fields[1] == b'SNAP' and fields[5] == b'1' and not initial_sent:
+                part, count = map(int, fields[7:9])
+                initial[part] = data
+                if len(initial) == count:
+                    for i in range(count - 1, 0, -1):
+                        relay.sendto(initial[i], watcher)
+                    relay.sendto(initial[count - 1], watcher)
+                    initial_sent = True
+                continue
+            if faults and fields[1] == b'EVENT' and fields[4] == b'4':
+                lost_event = True
+                continue
+            relay.sendto(data, watcher)
+        else:
+            raise AssertionError((view[2].read_text(), view[1].read_text()[-2000:]))
+        assert worker is not None
+        view[0].terminate()
+        output = finish(view, 143)
+        server_output = finish(session.server, 0)
+        if worker[0].poll() is None:
+            worker[0].terminate()
+        finish(worker, 143)
+
+    def events(text):
+        return [line for line in text.splitlines() if line.startswith('EVENT ')]
+
+    assert 'META TIMING 20' in output and 'META STREAM 0 A' in output
+    assert 'META PHASE 0 cars 1' in output and 'STATE 0 0 0 0 0 0' in output
+    assert 'FLOW 0 0 0 0 0 0 0 0 0 0 0' in output
+    assert events(output) and events(output)[-1] == events(server_output)[-1]
+    if not faults:
+        assert events(output) == events(server_output)
+        assert verify(output, config)['passed'] > 0
+        return
+
+    assert retried and lost_event and requests_seen == {1, 2}, requests_seen
+    assert output.count('SNAP_BEGIN ') == output.count('SNAP_END ') == 2
+    assert '\nСинхронизация: пропуск после события=3\n' in output
+    received = set(events(output))
+    sequence = 0
+    for line in output.splitlines():
+        if line.startswith('SNAP_END '):
+            sequence = int(line.split()[1])
+        elif line.startswith('EVENT '):
+            assert int(line.split()[1]) == sequence + 1, line
+            sequence += 1
+    assert received <= set(events(server_output))
+
+
+def observer(stack, build, directory):
+    for faults in (False, True):
+        path = directory / str(faults)
+        path.mkdir()
+        observer_case(stack, build, path, faults)
+
+
 if __name__ == '__main__':
-    suite = {'scenarios': scenarios, 'requests': requests, 'boundaries': boundaries}[sys.argv[2]]
+    suite = {'scenarios': scenarios, 'requests': requests, 'boundaries': boundaries,
+             'observer': observer}[sys.argv[2]]
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         suite(stack, Path(sys.argv[1]), Path(directory))

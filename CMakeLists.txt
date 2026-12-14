@@ -21,7 +21,7 @@ endif()
 add_library(crossroad STATIC src/config.c src/model.c src/io.c src/net.c src/protocol.c)
 target_include_directories(crossroad PUBLIC src)
 
-foreach(role server client)
+foreach(role server client observer)
   add_executable(crossroad_${role} src/${role}.c)
   target_link_libraries(crossroad_${role} PRIVATE crossroad)
 endforeach()
@@ -41,7 +41,7 @@ if(BUILD_TESTING)
   endforeach()
 
   find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-  foreach(suite scenarios requests boundaries)
+  foreach(suite scenarios requests boundaries observer)
     add_test(NAME ${suite} COMMAND ${Python3_EXECUTABLE} -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/run.py" "${CMAKE_CURRENT_BINARY_DIR}" ${suite})
     set_tests_properties(${suite} PROPERTIES TIMEOUT 20)

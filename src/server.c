@@ -2,11 +2,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 #define STARTUP_TIMEOUT (10000 * NS)
+#define WATCH_HEARTBEAT (250 * NS)
+#define SNAP_INTERVAL (50 * NS)
 
 typedef struct Worker {
   struct sockaddr_in address;
@@ -15,10 +18,18 @@ typedef struct Worker {
   bool emergency;
 } Worker;
 
+typedef struct Subscriber {
+  struct sockaddr_in address;
+  Snapshot snapshot;
+  uint64_t nonce, request, markAt, snapshotAt;
+} Subscriber;
+
 typedef struct Server {
   Model model;
   Worker workers[MAX_STREAMS];
+  Subscriber subscriber;
   uint64_t epoch, start;
+  int fd;
   bool started, failed;
 } Server;
 
@@ -27,11 +38,104 @@ static void Event(void *context, int stream, uint64_t sequence, uint64_t now,
   Server *s = context;
   if (s->failed)
     return;
-  char line[1024];
-  int n = snprintf(line, sizeof(line), "EVENT %" PRIu64 " %" PRIu64 " %d %s\n",
-                   sequence, now, stream, text);
-  if (n <= 0 || (size_t)n >= sizeof(line) || !WriteText(STDOUT_FILENO, line))
+  ViewFrame v = {.type = MODEL_EVENT,
+                 .epoch = s->epoch,
+                 .nonce = s->subscriber.nonce,
+                 .sequence = sequence,
+                 .now = now,
+                 .stream = stream};
+  char line[NET_DATAGRAM_SIZE];
+  if (strlen(text) >= sizeof(v.text)) {
     s->failed = true;
+    return;
+  }
+  strcpy(v.text, text);
+  if (!EventLine(line, sizeof(line), &v) || !WriteText(STDOUT_FILENO, line)) {
+    s->failed = true;
+    return;
+  }
+  if (v.nonce)
+    (void)ViewSend(s->fd, &s->subscriber.address, &v);
+}
+
+static void Part(const Server *s, ViewFrame *v, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  int n = vsnprintf(v->text, sizeof(v->text), format, args);
+  va_end(args);
+  if (n > 0 && (size_t)n < sizeof(v->text))
+    (void)ViewSend(s->fd, &s->subscriber.address, v);
+  ++v->part;
+}
+
+static void SendSnapshot(const Server *s) {
+  const Subscriber *sub = &s->subscriber;
+  const Config *c = &s->model.cfg;
+  const Snapshot *view = &sub->snapshot;
+  ViewFrame v = {.type = SNAP_PART,
+                 .nonce = sub->nonce,
+                 .epoch = s->epoch,
+                 .sequence = view->sequence,
+                 .now = view->now,
+                 .request = sub->request,
+                 .count = 2 + 2 * view->count + c->phaseCount};
+  Part(s, &v, "META TIMING %u %u %u %u", c->tickMs, c->minGreen, c->maxGreen,
+       c->clearance);
+  for (unsigned i = 0; i < view->count; ++i) {
+    const Stream *f = &c->streams[i];
+    Part(s, &v, "META STREAM %u %s %u %u %u %u %u %" PRIu32, i, f->name,
+         (unsigned)f->kind, (unsigned)f->direction, (unsigned)f->maneuver,
+         f->capacity, f->crossingTicks, c->conflicts[i]);
+  }
+  for (unsigned i = 0; i < c->phaseCount; ++i)
+    Part(s, &v, "META PHASE %u %s %" PRIu32, i, c->phases[i].name,
+         c->phases[i].mask);
+  Part(s, &v, "STATE %u %u %u %u %" PRIu64 " %u", view->phase,
+       (unsigned)view->state, view->signals, view->active, view->passed,
+       (unsigned)view->stop);
+  for (unsigned i = 0; i < view->count; ++i) {
+    const FlowView *f = &view->flows[i];
+    Part(s, &v,
+         "FLOW %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+         " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u",
+         i, f->queued, f->headId, f->activeId, f->leaveAt, f->arrived,
+         f->passed, f->refused, f->waitSum, f->waitMax, f->peak);
+  }
+}
+
+static void Watch(Server *s, const struct sockaddr_in *address,
+                  const Message *m, uint64_t now) {
+  Subscriber *sub = &s->subscriber;
+  if (sub->nonce &&
+      (sub->nonce != m->nonce || !NetSameAddress(&sub->address, address)))
+    return;
+  if (m->request < sub->request || now < sub->snapshotAt)
+    return;
+  if (!sub->nonce) {
+    sub->address = *address;
+    sub->nonce = m->nonce;
+    sub->markAt = now + WATCH_HEARTBEAT;
+  }
+  // Повтор запроса досылает части того же снимка, даже если модель
+  // продвинулась.
+  if (m->request > sub->request) {
+    sub->request = m->request;
+    ModelSnapshot(&s->model, &sub->snapshot);
+  }
+  sub->snapshotAt = now + SNAP_INTERVAL;
+  SendSnapshot(s);
+}
+
+static void Mark(Server *s, uint64_t now) {
+  Subscriber *sub = &s->subscriber;
+  if (!sub->nonce || now < sub->markAt)
+    return;
+  ViewFrame v = {.type = WATERMARK,
+                 .nonce = sub->nonce,
+                 .epoch = s->epoch,
+                 .sequence = s->model.sequence};
+  (void)ViewSend(s->fd, &sub->address, &v);
+  sub->markAt = now + WATCH_HEARTBEAT;
 }
 
 static void Welcome(const Server *s, int fd, unsigned i) {
@@ -140,13 +244,13 @@ static bool Receive(Server *s, int fd) {
       Register(s, fd, &packet.peer, &m, now);
     else if (m.type == ARRIVE || m.type == PING)
       Request(s, fd, &packet.peer, &m, now);
+    else if (m.type == WATCH)
+      Watch(s, &packet.peer, &m, now);
   }
   return true;
 }
 
-static uint64_t WakeAt(const Server *s) {
-  if (!s->started)
-    return s->epoch + STARTUP_TIMEOUT;
+static uint64_t ModelWakeAt(const Server *s) {
   const Model *m = &s->model;
   uint64_t next = m->now + m->tick - m->now % m->tick;
   if (m->display < next)
@@ -180,7 +284,12 @@ static bool Run(Server *s, int fd) {
     }
     if (s->failed || s->model.stop || interrupted)
       break;
-    int result = NetWait(&ready, 1, WakeAt(s));
+    Mark(s, now);
+    uint64_t deadline =
+        s->started ? ModelWakeAt(s) : s->epoch + STARTUP_TIMEOUT;
+    if (s->subscriber.nonce && s->subscriber.markAt < deadline)
+      deadline = s->subscriber.markAt;
+    int result = NetWait(&ready, 1, deadline);
     if (result < 0 && errno != EINTR)
       return false;
     if (result > 0) {
@@ -216,6 +325,7 @@ int main(int argc, char **argv) {
     perror("Открытие UDP-сокета");
     return 1;
   }
+  server.fd = fd;
   int flags = fcntl(STDOUT_FILENO, F_GETFL);
   if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
     perror("stdout");

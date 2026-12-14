@@ -17,6 +17,8 @@ static bool Valid(const Message *m) {
   case REJECT:
     return m->nonce &&
            (m->body.reason == UNKNOWN_STREAM || m->body.reason == STREAM_BUSY);
+  case WATCH:
+    return m->nonce && m->request;
   case ARRIVE:
   case RESULT:
   case PING:
@@ -47,6 +49,10 @@ bool ProtocolEncode(const Message *m, char *data, size_t capacity,
   case REJECT:
     n = snprintf(data, capacity, "CR1 REJECT %" PRIu64 " %u", m->nonce,
                  (unsigned)m->body.reason);
+    break;
+  case WATCH:
+    n = snprintf(data, capacity, "CR1 WATCH %" PRIu64 " %" PRIu64, m->nonce,
+                 m->request);
     break;
   case PING:
   case PONG:
@@ -128,6 +134,11 @@ bool ProtocolDecode(Message *m, const char *data, size_t size) {
       return false;
     parsed.type = REJECT;
     parsed.body.reason = (RejectReason)reason;
+  } else if (count == 4 && !strcmp(tokens[1], "WATCH")) {
+    if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) ||
+        !Number(tokens[3], UINT64_MAX, &parsed.request))
+      return false;
+    parsed.type = WATCH;
   } else {
     if (count == 5 && !strcmp(tokens[1], "PING"))
       parsed.type = PING;
@@ -168,4 +179,133 @@ NetResult ProtocolSend(int fd, const struct sockaddr_in *peer,
     return NET_ERROR;
   }
   return NetSend(fd, peer, data, size);
+}
+
+static bool ViewText(const char *text, size_t size) {
+  if (!size || size >= VIEW_TEXT_SIZE || text[0] == ' ')
+    return false;
+  for (size_t i = 0; i < size; ++i)
+    if ((unsigned char)text[i] < ' ' || (unsigned char)text[i] == 127)
+      return false;
+  return true;
+}
+
+static bool ViewValid(const ViewFrame *v) {
+  if (!v->nonce || !v->epoch)
+    return false;
+  if (v->type == WATERMARK)
+    return true;
+  const char *end = memchr(v->text, 0, sizeof(v->text));
+  if (!end || !ViewText(v->text, (size_t)(end - v->text)))
+    return false;
+  switch (v->type) {
+  case SNAP_PART:
+    return v->request && v->part < v->count && v->count <= VIEW_PARTS;
+  case MODEL_EVENT:
+    return v->sequence && v->stream >= -1 && v->stream < MAX_STREAMS;
+  case WATERMARK:
+    break;
+  }
+  return false;
+}
+
+NetResult ViewSend(int fd, const struct sockaddr_in *peer, const ViewFrame *v) {
+  char text[NET_DATAGRAM_SIZE];
+  int n = -1;
+  if (ViewValid(v)) {
+    switch (v->type) {
+    case SNAP_PART:
+      n = snprintf(text, sizeof(text),
+                   "CR1 SNAP %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                   " %" PRIu64 " %u %u %s",
+                   v->nonce, v->epoch, v->sequence, v->request, v->now, v->part,
+                   v->count, v->text);
+      break;
+    case MODEL_EVENT:
+      n = snprintf(text, sizeof(text),
+                   "CR1 EVENT %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                   " %u %s",
+                   v->nonce, v->epoch, v->sequence, v->now,
+                   (unsigned)(v->stream + 1), v->text);
+      break;
+    case WATERMARK:
+      n = snprintf(text, sizeof(text),
+                   "CR1 MARK %" PRIu64 " %" PRIu64 " %" PRIu64, v->nonce,
+                   v->epoch, v->sequence);
+      break;
+    }
+  }
+  if (n <= 0 || (size_t)n >= sizeof(text)) {
+    errno = EINVAL;
+    return NET_ERROR;
+  }
+  return NetSend(fd, peer, text, (size_t)n);
+}
+
+static char *Word(char **rest) {
+  char *start = *rest;
+  if (!start)
+    return NULL;
+  char *space = strchr(start, ' ');
+  if (space)
+    *space++ = 0;
+  *rest = space;
+  return start;
+}
+
+static bool ReadNumber(char **rest, uint64_t limit, uint64_t *value) {
+  const char *word = Word(rest);
+  return word && Number(word, limit, value);
+}
+
+bool ViewDecode(ViewFrame *v, const char *data, size_t size) {
+  if (!size || size > NET_DATAGRAM_SIZE || memchr(data, 0, size))
+    return false;
+  char text[NET_DATAGRAM_SIZE + 1], *rest = text;
+  memcpy(text, data, size);
+  text[size] = 0;
+  if (strcmp(Word(&rest), "CR1") || !rest)
+    return false;
+  const char *kind = Word(&rest);
+  ViewFrame parsed = {0};
+  if (!ReadNumber(&rest, UINT64_MAX, &parsed.nonce) ||
+      !ReadNumber(&rest, UINT64_MAX, &parsed.epoch) ||
+      !ReadNumber(&rest, UINT64_MAX, &parsed.sequence))
+    return false;
+  uint64_t part, count;
+  if (!strcmp(kind, "SNAP")) {
+    parsed.type = SNAP_PART;
+    if (!ReadNumber(&rest, UINT64_MAX, &parsed.request) ||
+        !ReadNumber(&rest, UINT64_MAX, &parsed.now) ||
+        !ReadNumber(&rest, VIEW_PARTS - 1, &part) ||
+        !ReadNumber(&rest, VIEW_PARTS, &count))
+      return false;
+    parsed.part = (unsigned)part;
+    parsed.count = (unsigned)count;
+  } else if (!strcmp(kind, "EVENT")) {
+    parsed.type = MODEL_EVENT;
+    if (!ReadNumber(&rest, UINT64_MAX, &parsed.now) ||
+        !ReadNumber(&rest, MAX_STREAMS, &part))
+      return false;
+    parsed.stream = (int)part - 1;
+  } else if (!strcmp(kind, "MARK") && !rest) {
+    parsed.type = WATERMARK;
+  } else {
+    return false;
+  }
+  if (parsed.type != WATERMARK) {
+    if (!rest || !ViewText(rest, strlen(rest)))
+      return false;
+    strcpy(parsed.text, rest);
+  }
+  if (!ViewValid(&parsed))
+    return false;
+  *v = parsed;
+  return true;
+}
+
+bool EventLine(char *line, size_t capacity, const ViewFrame *v) {
+  int n = snprintf(line, capacity, "EVENT %" PRIu64 " %" PRIu64 " %d %s\n",
+                   v->sequence, v->now, v->stream, v->text);
+  return n > 0 && (size_t)n < capacity;
 }

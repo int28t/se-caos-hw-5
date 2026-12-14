@@ -47,6 +47,8 @@ int main(void) {
   (void)RoundTrip(
       (Message){.type = PONG, .epoch = 14, .session = 2, .request = 5},
       "CR1 PONG 14 2 5");
+  (void)RoundTrip((Message){.type = WATCH, .nonce = 37, .request = 5},
+                  "CR1 WATCH 37 5");
   result = RoundTrip((Message){.type = ARRIVE,
                                .epoch = 14,
                                .session = 2,
@@ -95,5 +97,23 @@ int main(void) {
   memset(hello.body.stream, 'A', sizeof(hello.body.stream));
   size_t size;
   CHECK(!ProtocolEncode(&hello, data, sizeof(data), &size));
+
+  ViewFrame view;
+  const char *event = "CR1 EVENT 1 2 3 400 0 Начало фазы: имя=cars";
+  CHECK(ViewDecode(&view, event, strlen(event)) && view.type == MODEL_EVENT &&
+        view.sequence == 3 && view.stream == -1 && view.now == 400 &&
+        strcmp(view.text, "Начало фазы: имя=cars") == 0);
+  const char *part = "CR1 SNAP 1 2 0 1 0 49 50 FLOW 0 0";
+  CHECK(ViewDecode(&view, part, strlen(part)) && view.type == SNAP_PART &&
+        view.part == VIEW_PARTS - 1 && view.count == VIEW_PARTS);
+  const char *mark = "CR1 MARK 1 2 0";
+  CHECK(ViewDecode(&view, mark, strlen(mark)) && view.type == WATERMARK);
+  const char *badView[] = {
+      "CR1 SNAP 1 2 0 1 0 4 4 FLOW 0 0", "CR1 SNAP 1 2 0 0 0 0 3 STATE 0",
+      "CR1 SNAP 1 2 0 1 0 0 51 STATE 0", "CR1 MARK 1 2 1 extra",
+      "CR1 EVENT 1 2 0 0 0 noop",        "CR1 EVENT 1 2 1 0 17 noop",
+      "CR1 EVENT 1 2 1 0 0 a\nb"};
+  for (size_t i = 0; i < sizeof(badView) / sizeof(*badView); ++i)
+    CHECK(!ViewDecode(&view, badView[i], strlen(badView[i])));
   return 0;
 }
