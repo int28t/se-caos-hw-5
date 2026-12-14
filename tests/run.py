@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from pathlib import Path
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -91,12 +92,9 @@ phase idle Z
     clients = {name: session.client(name, name) for name in ('A', 'P', 'Z')}
     result = session.check_log()
     assert result['arrived'] > 2 and result['passed'] > 0, result
-    # Сервер останавливается по периоду; STOP появится на этапе 8.
     for name, job in clients.items():
-        assert job[0].poll() is None, (name, job[2].read_text())
-    for name, job in clients.items():
-        out = finish(job, 1)
-        assert 'таймаут' in job[2].read_text()
+        out = finish(job, 0)
+        assert 'STOP причина=1 сигнал=0' in out
         assert f'Регистрация: поток={name}' in out
         if name != 'Z':
             events = [line for line in out.splitlines() if line.startswith('Прибытие:')]
@@ -117,14 +115,20 @@ phase cars A
 '''
     session = Session(stack, build, directory, config)
     with bound_socket() as relay, bound_socket() as stranger:
-        relay.settimeout(4)
+        relay.settimeout(0.05)
         client = session.client('client', 'A', relay.getsockname())
         first, dropped, repeated = None, None, 0
         busy = None
         client_address = None
+        delivered = False
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            data, address = relay.recvfrom(1024)
+            if client[0].poll() is not None:
+                break
+            try:
+                data, address = relay.recvfrom(1024)
+            except socket.timeout:
+                continue
             if address == session.address:
                 assert client_address is not None
                 if data.startswith(b'CR1 RESULT '):
@@ -140,13 +144,16 @@ phase cars A
                         continue
                     assert data == dropped and repeated >= 2, (data, dropped, repeated)
                     relay.sendto(data, client_address)
-                    break
+                    delivered = True
+                    continue
                 relay.sendto(data, client_address)
                 if busy is None and data.startswith(b'CR1 WELCOME '):
                     busy = session.client('busy', 'A')
             else:
                 client_address = address
                 if data.startswith(b'CR1 ARRIVE '):
+                    if delivered:
+                        continue
                     if first is None:
                         first = data
                     assert data == first, (data, first)
@@ -154,14 +161,14 @@ phase cars A
                 relay.sendto(data, session.address)
         else:
             raise AssertionError('Нет ответа на повторный ARRIVE')
-        assert dropped is not None and repeated >= 2
+        assert dropped is not None and repeated >= 2 and delivered
         assert busy is not None
         finish(busy, 2)
         assert 'направление уже занято' in busy[2].read_text()
         result = session.check_log()
         assert result['arrived'] == result['passed'] == 1, result
-        client[0].terminate()
-        assert finish(client, 143).count('Прибытие: поток=A ') == 1
+        out = finish(client, 0)
+        assert out.count('Прибытие: поток=A ') == 1 and 'STOP причина=2 сигнал=0' in out
 
 
 def register(peer, address, nonce=1):
@@ -258,7 +265,7 @@ phase cars A
             output = view[1].read_text()
             if worker is None and 'SNAP_END 0\n' in output:
                 worker = session.client('worker', 'A')
-            if 'ИТОГО:' in output:
+            if view[0].poll() is not None:
                 break
             try:
                 data, address = relay.recvfrom(1024)
@@ -266,12 +273,13 @@ phase cars A
                 continue
             if address != session.address:
                 watcher = address
-                _, kind, _, number = data.split()
-                if kind in (b'WATCH_KEEP', b'WATCH_BYE'):
+                fields = data.split()
+                kind = fields[1]
+                if kind in (b'WATCH_KEEP', b'WATCH_BYE', b'STOP_ACK'):
                     relay.sendto(data, session.address)
                     continue
                 assert kind == b'WATCH', data
-                number = int(number)
+                number = int(fields[3])
                 requests_seen.add(number)
                 if faults and number == 1 and initial_sent and not retried:
                     assert 'SNAP_BEGIN' not in output
@@ -298,12 +306,9 @@ phase cars A
         else:
             raise AssertionError((view[2].read_text(), view[1].read_text()[-2000:]))
         assert worker is not None
-        view[0].terminate()
-        output = finish(view, 143)
+        output = finish(view, 0)
         server_output = finish(session.server, 0)
-        if worker[0].poll() is None:
-            worker[0].terminate()
-        finish(worker, 143)
+        assert 'STOP причина=1 сигнал=0' in finish(worker, 0)
 
     assert 'META TIMING 20' in output and 'META STREAM 0 A' in output
     assert 'META PHASE 0 cars 1' in output and 'STATE 0 0 0 0 0 0' in output
@@ -366,15 +371,11 @@ def simultaneous_observers(stack, build, directory, config):
     assert int(snapshot.split()[1]) > last_seen, snapshot
     session.server[0].terminate()
     server_output = finish(session.server, 143)
-    for watcher in (first, third):
-        wait_output(watcher, lambda text: 'ИТОГО:' in text)
-        watcher[0].terminate()
     full_output = finish(first, 143)
     assert events(full_output) == events(server_output)
     assert verify(full_output, config)['passed'] > 0
     assert events(finish(third, 143))[-1] == events(full_output)[-1]
-    worker[0].terminate()
-    finish(worker, 143)
+    assert 'STOP причина=3' in finish(worker, 143)
 
 
 def watched(peer, server, nonce, request=1):
@@ -441,8 +442,7 @@ def subscription_limit(stack, build, directory, config):
         assert watched(peers[2][0], session.address, 3, request=2) == epoch
     session.server[0].terminate()
     assert verify(finish(session.server, 143), config)['passed'] > 0
-    worker[0].terminate()
-    finish(worker, 143)
+    assert 'STOP причина=3' in finish(worker, 143)
 
 
 def observers(stack, build, directory):
@@ -536,12 +536,103 @@ phase idle B
         log = finish(session.server, 143)
         assert 'Выход: поток=A id=1 ' in log
         assert verify(log, config)['arrived'] == 3
-        after[0].terminate()
-        finish(after, 143)
+        assert 'STOP причина=3' in finish(after, 143)
+
+
+def shutdown_case(stack, build, directory, blackout):
+    config = '''ticks 0
+target 0
+tick_ms 20
+strategy fixed
+min_green 2
+max_green 4
+stream A car north straight 3 2 1000
+phase cars A
+'''
+    session = Session(stack, build, directory, config)
+    with bound_socket() as relay:
+        relay.settimeout(0.05)
+        watcher = session.start('observer', 'watcher', relay.getsockname())
+        worker = session.client('worker', 'A', relay.getsockname())
+        destinations = [None, None]
+        stops, acknowledgements = [0, 0], [0, 0]
+        sent_signal, server_elapsed, final_event = None, None, None
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if sent_signal is None and 'Прибытие:' in worker[1].read_text() and 'Выход:' in watcher[1].read_text():
+                sent_signal = time.monotonic()
+                session.server[0].send_signal(signal.SIGINT)
+            if sent_signal is not None and server_elapsed is None and session.server[0].poll() is not None:
+                server_elapsed = time.monotonic() - sent_signal
+            if server_elapsed is not None and all(job[0].poll() is not None for job in (worker, watcher)):
+                break
+            try:
+                data, address = relay.recvfrom(1024)
+            except socket.timeout:
+                continue
+            fields = data.split()
+            kind = fields[1]
+            if address == session.address:
+                if kind == b'STOP':
+                    role = 0 if int(fields[3]) else 1
+                    stops[role] += 1
+                    assert fields[5:7] == [b'3', b'2'], data
+                    if blackout or stops[role] == 1:
+                        continue
+                    relay.sendto(data, destinations[role])
+                    if role == 1 and final_event is not None:
+                        relay.sendto(final_event, destinations[role])
+                        final_event = None
+                    continue
+                role = 0 if kind in (b'WELCOME', b'RESULT', b'PONG') else 1
+                if sent_signal is not None and blackout:
+                    continue
+                if kind == b'EVENT' and 'ИТОГО:'.encode() in data:
+                    final_event = data
+                    continue
+                relay.sendto(data, destinations[role])
+                continue
+            if kind == b'HELLO':
+                destinations[0] = address
+            elif kind == b'WATCH':
+                destinations[1] = address
+            if kind == b'STOP_ACK':
+                role = 0 if int(fields[3]) else 1
+                acknowledgements[role] += 1
+                if acknowledgements[role] == 1:
+                    continue
+            if sent_signal is None or not blackout:
+                relay.sendto(data, session.address)
+        else:
+            raise AssertionError((stops, acknowledgements, worker[2].read_text(), watcher[2].read_text()))
+
+        log = finish(session.server, 130)
+        assert log.count('ИТОГО:') == 1 and verify(log, config)['passed'] > 0
+        assert server_elapsed < 2.5, server_elapsed
+        if blackout:
+            assert min(stops) >= 2 and acknowledgements == [0, 0]
+            assert server_elapsed >= 0.8, server_elapsed
+            for job in (worker, watcher):
+                finish(job, 1)
+                assert 'таймаут' in job[2].read_text()
+        else:
+            assert min(stops) >= 3 and min(acknowledgements) >= 2, (stops, acknowledgements)
+            out = finish(watcher, 130)
+            assert out.count('STOP причина=3 сигнал=2') == 1
+            assert events(out)[-1] == events(log)[-1] and final_event is None
+            assert finish(worker, 130).count('STOP причина=3 сигнал=2') == 1
+
+
+def lifecycle(stack, build, directory):
+    for blackout in (False, True):
+        path = directory / str(blackout)
+        path.mkdir()
+        shutdown_case(stack, build, path, blackout)
 
 
 if __name__ == '__main__':
     suite = {'scenarios': scenarios, 'requests': requests, 'boundaries': boundaries,
-             'observer': observer, 'observers': observers, 'control': control}[sys.argv[2]]
+             'observer': observer, 'observers': observers, 'control': control,
+             'lifecycle': lifecycle}[sys.argv[2]]
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         suite(stack, Path(sys.argv[1]), Path(directory))

@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "shutdown.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -71,7 +72,8 @@ static int Reply(Client *c, const Message *m, const char *stream,
       return 2;
     }
     c->config = m->body.generator;
-    c->request = (Message){.epoch = m->epoch, .session = m->session};
+    c->request =
+        (Message){.epoch = m->epoch, .session = m->session, .nonce = m->nonce};
     c->start = c->nextTick = now;
     n = snprintf(line, sizeof(line), "Регистрация: поток=%s\n", stream);
   } else {
@@ -136,6 +138,14 @@ static int Run(Client *c, int fd, const struct sockaddr_in *address,
     Message m;
     if (received == NET_OK && NetSameAddress(&packet.peer, address) &&
         ProtocolDecode(&m, packet.data, packet.size)) {
+      if (m.type == STOP_NOTICE && m.session && m.nonce == c->request.nonce &&
+          (!c->request.epoch ||
+           (m.epoch == c->request.epoch && m.session == c->request.session))) {
+        if (!ConfirmStop(fd, address, &m, NULL, NULL) ||
+            !PrintStop(&m.body.stop))
+          return 1;
+        return StopStatus(m.body.stop.reason, m.body.stop.signo);
+      }
       if (m.type == KICK && m.epoch == c->request.epoch &&
           m.session == c->request.session) {
         return WriteText(STDOUT_FILENO, "Клиент отключён сервером\n") ? 0 : 1;

@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "shutdown.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -523,6 +524,89 @@ static bool Run(Server *s, int control) {
   return true;
 }
 
+typedef struct PendingStop {
+  const struct sockaddr_in *address;
+  uint64_t nonce, session;
+} PendingStop;
+
+static bool Acknowledge(Server *s, PendingStop *peers, unsigned count,
+                        unsigned *pending) {
+  for (unsigned n = 0; n < 32 && *pending; ++n) {
+    Datagram packet;
+    NetResult result = NetReceive(s->fd, &packet);
+    if (result == NET_AGAIN)
+      break;
+    if (result == NET_ERROR)
+      return PeerError(errno);
+    Message reply;
+    if (result != NET_OK || !ProtocolDecode(&reply, packet.data, packet.size) ||
+        reply.type != STOP_ACK || reply.epoch != s->epoch)
+      continue;
+    for (unsigned i = 0; i < count; ++i) {
+      PendingStop *p = &peers[i];
+      if (p->address && p->nonce == reply.nonce &&
+          p->session == reply.session &&
+          NetSameAddress(p->address, &packet.peer)) {
+        p->address = NULL;
+        --*pending;
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+static bool Drain(Server *s, StopNotice notice) {
+  uint64_t now;
+  if (!NetNow(&now))
+    return false;
+  Expire(s, now);
+  PendingStop peers[MAX_STREAMS + MAX_OBSERVERS];
+  unsigned count = 0;
+  for (unsigned i = 0; i < s->model.cfg.streamCount; ++i) {
+    Worker *w = &s->workers[i];
+    if (w->session)
+      peers[count++] = (PendingStop){&w->address, w->nonce, w->session};
+  }
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
+    Subscriber *sub = &s->subscribers[i];
+    if (sub->nonce)
+      peers[count++] = (PendingStop){&sub->address, sub->nonce, 0};
+  }
+
+  uint64_t until = now + STOP_BUDGET, next = now;
+  unsigned pending = count;
+  struct pollfd ready = {.fd = s->fd, .events = POLLIN};
+  while (pending) {
+    if (!NetNow(&now))
+      return false;
+    if (now >= until)
+      return true;
+    if (now >= next) {
+      for (unsigned i = 0; i < count; ++i) {
+        const PendingStop *p = &peers[i];
+        if (p->address) {
+          Message message = {.type = STOP_NOTICE,
+                             .epoch = s->epoch,
+                             .session = p->session,
+                             .nonce = p->nonce,
+                             .body.stop = notice};
+          (void)ProtocolSend(s->fd, p->address, &message);
+        }
+      }
+      next = now + STOP_RETRY;
+    }
+    int result = NetDrainWait(&ready, 1, next < until ? next : until);
+    if (result < 0 && errno != EINTR)
+      return false;
+    if (result > 0 &&
+        (!SocketReady(s->fd, ready.revents) ||
+         ((ready.revents & POLLIN) && !Acknowledge(s, peers, count, &pending))))
+      return false;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   struct sockaddr_in address, local;
   if ((argc != 4 && argc != 5) || !NetAddress(&address, argv[1], argv[2]) ||
@@ -571,15 +655,21 @@ int main(int argc, char **argv) {
               interrupted && ok ? (unsigned)interrupted : 0);
   if (server.failed)
     fprintf(stderr, "Ошибка записи журнала в stdout\n");
+  StopNotice notice = {
+      .sequence = server.model.sequence,
+      .reason = !ok || server.failed ? ERROR : server.model.stop,
+      .signo = ok && !server.failed && server.model.stop == SIGNAL
+                   ? server.model.signo
+                   : 0};
+  if (!Drain(&server, notice)) {
+    perror("Отправка STOP");
+    ok = false;
+  }
   if (close(fd) < 0)
     ok = false;
   if (control >= 0 && close(control) < 0)
     ok = false;
   if (fcntl(STDOUT_FILENO, F_SETFL, flags) < 0)
     ok = false;
-  if (!ok || server.failed || server.model.stop == ERROR)
-    return 1;
-  if (server.model.stop == SIGNAL)
-    return 128 + (int)server.model.signo;
-  return server.model.stop == UNREACHABLE ? 3 : 0;
+  return ok ? StopStatus(notice.reason, notice.signo) : 1;
 }

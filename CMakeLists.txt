@@ -18,7 +18,7 @@ elseif(ENABLE_SANITIZERS)
   message(FATAL_ERROR "ENABLE_SANITIZERS requires GCC or Clang")
 endif()
 
-add_library(crossroad STATIC src/config.c src/model.c src/io.c src/net.c src/protocol.c)
+add_library(crossroad STATIC src/config.c src/model.c src/io.c src/net.c src/protocol.c src/shutdown.c)
 target_include_directories(crossroad PUBLIC src)
 
 foreach(role server client observer)
@@ -44,7 +44,7 @@ if(BUILD_TESTING)
   endforeach()
 
   find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-  foreach(suite scenarios requests boundaries observer observers control)
+  foreach(suite scenarios requests boundaries observer observers control lifecycle)
     add_test(NAME ${suite} COMMAND ${Python3_EXECUTABLE} -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/run.py" "${CMAKE_CURRENT_BINARY_DIR}" ${suite})
     set_tests_properties(${suite} PROPERTIES TIMEOUT 20)

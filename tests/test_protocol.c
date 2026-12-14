@@ -131,6 +131,20 @@ int main(void) {
                   "CR1 KICK 37 5");
   (void)RoundTrip((Message){.type = UNSUB, .epoch = 37, .nonce = 5},
                   "CR1 UNSUB 5 37");
+  result = RoundTrip((Message){.type = STOP_NOTICE,
+                               .epoch = 37,
+                               .nonce = 5,
+                               .body.stop = {71, SIGNAL, SIGINT}},
+                     "CR1 STOP 37 0 5 3 2 71");
+  CHECK(result.body.stop.reason == SIGNAL && result.body.stop.signo == SIGINT &&
+        result.body.stop.sequence == 71);
+  (void)RoundTrip(
+      (Message){.type = STOP_ACK, .epoch = 37, .session = 3, .nonce = 5},
+      "CR1 STOP_ACK 37 3 5");
+  const char *badStop[] = {"CR1 STOP 37 0 5 0 0 71", "CR1 STOP 37 0 5 3 9 71",
+                           "CR1 STOP 37 0 5 1 2 71", "CR1 STOP_ACK 37 0 0"};
+  for (size_t i = 0; i < sizeof(badStop) / sizeof(*badStop); ++i)
+    CHECK(!ProtocolDecode(&result, badStop[i], strlen(badStop[i])));
   ControlCommand command;
   Datagram packet = {.data = "CR1 CTL 10 off North"};
   packet.size = strlen(packet.data);

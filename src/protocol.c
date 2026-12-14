@@ -26,6 +26,14 @@ static bool Valid(const Message *m) {
     return m->nonce && m->epoch;
   case KICK:
     return m->epoch && m->session;
+  case STOP_NOTICE:
+    return m->epoch && m->nonce && m->body.stop.reason >= PERIOD &&
+           m->body.stop.reason <= UNREACHABLE &&
+           (m->body.stop.reason == SIGNAL ? (m->body.stop.signo == SIGINT ||
+                                             m->body.stop.signo == SIGTERM)
+                                          : !m->body.stop.signo);
+  case STOP_ACK:
+    return m->epoch && m->nonce;
   case ARRIVE:
   case RESULT:
   case PING:
@@ -73,6 +81,17 @@ bool ProtocolEncode(const Message *m, char *data, size_t capacity,
   case KICK:
     n = snprintf(data, capacity, "CR1 KICK %" PRIu64 " %" PRIu64, m->epoch,
                  m->session);
+    break;
+  case STOP_NOTICE:
+    n = snprintf(data, capacity,
+                 "CR1 STOP %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u %" PRIu64,
+                 m->epoch, m->session, m->nonce, (unsigned)m->body.stop.reason,
+                 m->body.stop.signo, m->body.stop.sequence);
+    break;
+  case STOP_ACK:
+    n = snprintf(data, capacity,
+                 "CR1 STOP_ACK %" PRIu64 " %" PRIu64 " %" PRIu64, m->epoch,
+                 m->session, m->nonce);
     break;
   case PING:
   case PONG:
@@ -173,6 +192,22 @@ bool ProtocolDecode(Message *m, const char *data, size_t size) {
         !Number(tokens[3], UINT64_MAX, &parsed.session))
       return false;
     parsed.type = KICK;
+  } else if ((count == 8 && !strcmp(tokens[1], "STOP")) ||
+             (count == 5 && !strcmp(tokens[1], "STOP_ACK"))) {
+    if (!Number(tokens[2], UINT64_MAX, &parsed.epoch) ||
+        !Number(tokens[3], UINT64_MAX, &parsed.session) ||
+        !Number(tokens[4], UINT64_MAX, &parsed.nonce))
+      return false;
+    parsed.type = count == 5 ? STOP_ACK : STOP_NOTICE;
+    if (parsed.type == STOP_NOTICE) {
+      uint64_t reason, signo;
+      if (!Number(tokens[5], UNREACHABLE, &reason) ||
+          !Number(tokens[6], UINT8_MAX, &signo) ||
+          !Number(tokens[7], UINT64_MAX, &parsed.body.stop.sequence))
+        return false;
+      parsed.body.stop.reason = (Stop)reason;
+      parsed.body.stop.signo = (unsigned)signo;
+    }
   } else {
     if (count == 5 && !strcmp(tokens[1], "PING"))
       parsed.type = PING;

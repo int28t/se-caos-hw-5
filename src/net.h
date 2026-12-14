@@ -31,5 +31,6 @@ extern volatile sig_atomic_t interrupted;
 bool NetSignals(void);
 // Срок в наносекундах монотонных часов. EINTR возвращается вызывающему циклу.
 int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline);
+int NetDrainWait(struct pollfd *fds, nfds_t count, uint64_t deadline);
 
 #endif

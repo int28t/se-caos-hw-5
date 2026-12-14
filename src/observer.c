@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "shutdown.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -23,7 +24,7 @@ typedef struct Observer {
   ViewFrame events[EVENT_WINDOW];
   uint64_t nonce, epoch, request, sequence, highest;
   uint64_t last, retryAt, snapshotSince, gapAt, keepAt;
-  bool ready;
+  bool ready, stopping;
 } Observer;
 
 static bool PrintSnapshot(const Assembly *s) {
@@ -88,7 +89,8 @@ static bool Flush(Observer *o, uint64_t now) {
   return true;
 }
 
-static bool Receive(Observer *o, const Datagram *packet, uint64_t now) {
+static bool Receive(void *context, const Datagram *packet, uint64_t now) {
+  Observer *o = context;
   ViewFrame v;
   if (!ViewDecode(&v, packet->data, packet->size) || v.nonce != o->nonce ||
       (o->epoch && o->epoch != v.epoch))
@@ -183,6 +185,21 @@ static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
       Message reply;
       if (ProtocolDecode(&reply, packet.data, packet.size) &&
           reply.nonce == o->nonce) {
+        if (reply.type == STOP_NOTICE && !reply.session &&
+            (!o->epoch || o->epoch == reply.epoch)) {
+          o->epoch = reply.epoch;
+          o->stopping = true;
+          if (!ConfirmStop(fd, address, &reply, Receive, o))
+            return 1;
+          if (o->sequence < reply.body.stop.sequence)
+            fprintf(stderr,
+                    "Неполный журнал: последнее событие=%" PRIu64
+                    ", на сервере=%" PRIu64 "\n",
+                    o->sequence, reply.body.stop.sequence);
+          if (!PrintStop(&reply.body.stop))
+            return 1;
+          return StopStatus(reply.body.stop.reason, reply.body.stop.signo);
+        }
         if (reply.type == UNSUB && o->epoch == reply.epoch)
           return WriteText(STDOUT_FILENO, "Наблюдатель отключён сервером\n")
                      ? 0
@@ -228,7 +245,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   int status = Run(&observer, fd, &address);
-  if (observer.epoch)
+  if (observer.epoch && !observer.stopping)
     (void)SubscriptionMessage(&observer, fd, &address, WATCH_BYE);
   if (close(fd) < 0 && !status)
     status = 1;

@@ -113,9 +113,10 @@ bool NetNow(uint64_t *now) {
   return true;
 }
 
-int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
+static int Wait(struct pollfd *fds, nfds_t count, uint64_t deadline,
+                bool interruptible) {
   for (;;) {
-    if (interrupted) {
+    if (interruptible && interrupted) {
       errno = EINTR;
       return -1;
     }
@@ -130,4 +131,12 @@ int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
     if (result != 0 || !left)
       return result;
   }
+}
+
+int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
+  return Wait(fds, count, deadline, true);
+}
+
+int NetDrainWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
+  return Wait(fds, count, deadline, false);
 }

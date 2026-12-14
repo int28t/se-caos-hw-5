@@ -16,7 +16,9 @@ typedef enum MessageType {
   WATCH_KEEP,
   WATCH_BYE,
   KICK,
-  UNSUB
+  UNSUB,
+  STOP_NOTICE,
+  STOP_ACK
 } MessageType;
 typedef enum RejectReason {
   UNKNOWN_STREAM = 1,
@@ -27,6 +29,11 @@ typedef enum RejectReason {
 typedef struct GeneratorConfig {
   unsigned index, seed, rate, kind, emergencyRate, tickMs;
 } GeneratorConfig;
+typedef struct StopNotice {
+  uint64_t sequence;
+  Stop reason;
+  unsigned signo;
+} StopNotice;
 typedef struct Message {
   MessageType type;
   uint64_t nonce, epoch, session, request;
@@ -36,6 +43,7 @@ typedef struct Message {
     bool accepted;
     RejectReason reason;
     GeneratorConfig generator;
+    StopNotice stop;
   } body;
 } Message;
 
