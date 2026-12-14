@@ -78,6 +78,8 @@ typedef struct Snapshot {
 bool ValidName(const char *text);
 bool Number(const char *text, uint64_t limit, uint64_t *value);
 bool WriteText(int fd, const char *text);
+int OutputNonblocking(void);
+bool OutputRestore(int flags);
 bool ReadText(const char *path, char *text, size_t capacity);
 bool ConfigLoad(Config *cfg, const char *path);
 // cfg должна пройти ConfigLoad; временем владеет вызывающий сервер.

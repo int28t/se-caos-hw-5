@@ -1,7 +1,6 @@
 #include "protocol.h"
 #include "shutdown.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -101,7 +100,6 @@ static int Reply(Client *c, const Message *m, const char *stream,
 
 static int Run(Client *c, int fd, const struct sockaddr_in *address,
                const char *stream) {
-  struct pollfd ready = {.fd = fd, .events = POLLIN};
   while (!interrupted) {
     uint64_t now;
     if (!NetNow(&now))
@@ -122,22 +120,13 @@ static int Run(Client *c, int fd, const struct sockaddr_in *address,
     uint64_t next = c->pending ? c->sendAt : c->lastReply + HEARTBEAT;
     if (!c->pending && c->config.rate && c->nextTick < next)
       next = c->nextTick;
-    int result = NetWait(&ready, 1, next < deadline ? next : deadline);
-    if (result < 0 && errno != EINTR)
-      break;
-    if (result <= 0)
-      continue;
-    if (ready.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-      errno = EIO;
-      break;
-    }
     Datagram packet;
-    NetResult received = NetReceive(fd, &packet);
+    NetResult received =
+        NetReadPeer(fd, address, &packet, next < deadline ? next : deadline);
     if (received == NET_ERROR)
       break;
     Message m;
-    if (received == NET_OK && NetSameAddress(&packet.peer, address) &&
-        ProtocolDecode(&m, packet.data, packet.size)) {
+    if (received == NET_OK && ProtocolDecode(&m, packet.data, packet.size)) {
       if (m.type == STOP_NOTICE && m.session && m.nonce == c->request.nonce &&
           (!c->request.epoch ||
            (m.epoch == c->request.epoch && m.session == c->request.session))) {
@@ -182,8 +171,8 @@ int main(int argc, char **argv) {
     perror("Открытие UDP-сокета");
     return 1;
   }
-  int flags = fcntl(STDOUT_FILENO, F_GETFL);
-  if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
+  int flags = OutputNonblocking();
+  if (flags < 0) {
     perror("stdout");
     (void)close(fd);
     return 1;
@@ -191,7 +180,7 @@ int main(int argc, char **argv) {
   int status = Run(&client, fd, &address, argv[3]);
   if (close(fd) < 0 && !status)
     status = 1;
-  if (fcntl(STDOUT_FILENO, F_SETFL, flags) < 0 && !status)
+  if (!OutputRestore(flags) && !status)
     status = 1;
   return status;
 }

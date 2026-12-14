@@ -1,7 +1,6 @@
 #include "protocol.h"
 #include "shutdown.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -638,8 +637,8 @@ int main(int argc, char **argv) {
     (void)close(fd);
     return 1;
   }
-  int flags = fcntl(STDOUT_FILENO, F_GETFL);
-  if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
+  int flags = OutputNonblocking();
+  if (flags < 0) {
     perror("stdout");
     if (control >= 0)
       (void)close(control);
@@ -669,7 +668,7 @@ int main(int argc, char **argv) {
     ok = false;
   if (control >= 0 && close(control) < 0)
     ok = false;
-  if (fcntl(STDOUT_FILENO, F_SETFL, flags) < 0)
+  if (!OutputRestore(flags))
     ok = false;
   return ok ? StopStatus(notice.reason, notice.signo) : 1;
 }

@@ -71,6 +71,17 @@ def events(text):
     return [line for line in text.splitlines() if line.startswith('EVENT ')]
 
 
+def single_direction(ticks=0):
+    return f'''ticks {ticks}
+tick_ms 20
+strategy fixed
+min_green 2
+max_green 4
+stream A car north straight 3 2 1000
+phase cars A
+'''
+
+
 def scenarios(stack, build, directory):
     config = '''ticks 220
 tick_ms 10
@@ -243,14 +254,7 @@ phase cars A
 
 
 def observer_case(stack, build, directory, faults):
-    config = '''ticks 65
-tick_ms 20
-strategy fixed
-min_green 2
-max_green 4
-stream A car north straight 3 2 1000
-phase cars A
-'''
+    config = single_direction(65)
     session = Session(stack, build, directory, config)
     with bound_socket() as relay:
         relay.settimeout(0.05)
@@ -446,19 +450,10 @@ def subscription_limit(stack, build, directory, config):
 
 
 def observers(stack, build, directory):
-    config = '''ticks 0
-target 0
-tick_ms 20
-strategy fixed
-min_green 2
-max_green 4
-stream A car north straight 3 2 1000
-phase cars A
-'''
     for check in (simultaneous_observers, subscription_limit):
         path = directory / check.__name__
         path.mkdir()
-        check(stack, build, path, config)
+        check(stack, build, path, single_direction())
 
 
 def ctl(session, *command, status=0):
@@ -540,15 +535,7 @@ phase idle B
 
 
 def shutdown_case(stack, build, directory, blackout):
-    config = '''ticks 0
-target 0
-tick_ms 20
-strategy fixed
-min_green 2
-max_green 4
-stream A car north straight 3 2 1000
-phase cars A
-'''
+    config = single_direction()
     session = Session(stack, build, directory, config)
     with bound_socket() as relay:
         relay.settimeout(0.05)

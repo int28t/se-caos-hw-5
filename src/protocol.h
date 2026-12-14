@@ -93,5 +93,6 @@ NetResult ControlRespond(int fd, const struct sockaddr_in *peer,
                          const ControlReply *reply);
 bool ControlDecode(ControlCommand *command, const Datagram *packet);
 bool ControlDecodeReply(ControlReply *reply, const Datagram *packet);
+bool ControlParse(ControlCommand *command, const char *action, const char *arg);
 
 #endif

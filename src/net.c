@@ -140,3 +140,21 @@ int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
 int NetDrainWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
   return Wait(fds, count, deadline, false);
 }
+
+NetResult NetReadPeer(int fd, const struct sockaddr_in *peer, Datagram *packet,
+                      uint64_t deadline) {
+  struct pollfd ready = {.fd = fd, .events = POLLIN};
+  int result = NetWait(&ready, 1, deadline);
+  if (result < 0)
+    return errno == EINTR ? NET_AGAIN : NET_ERROR;
+  if (!result)
+    return NET_AGAIN;
+  if (ready.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    errno = EIO;
+    return NET_ERROR;
+  }
+  NetResult received = NetReceive(fd, packet);
+  return received == NET_OK && !NetSameAddress(&packet->peer, peer)
+             ? NET_DROPPED
+             : received;
+}

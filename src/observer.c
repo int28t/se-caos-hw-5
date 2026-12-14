@@ -1,7 +1,6 @@
 #include "protocol.h"
 #include "shutdown.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -89,24 +88,27 @@ static bool Flush(Observer *o, uint64_t now) {
   return true;
 }
 
-static bool Receive(void *context, const Datagram *packet, uint64_t now) {
-  Observer *o = context;
-  ViewFrame v;
-  if (!ViewDecode(&v, packet->data, packet->size) || v.nonce != o->nonce ||
-      (o->epoch && o->epoch != v.epoch))
+static bool ApplyFrame(Observer *o, const ViewFrame *v, uint64_t now) {
+  if (v->nonce != o->nonce || (o->epoch && o->epoch != v->epoch))
     return true;
-  o->epoch = v.epoch;
+  o->epoch = v->epoch;
   o->last = now;
-  if (v.sequence > o->highest)
-    o->highest = v.sequence;
-  if (v.type == MODEL_EVENT && v.sequence > o->sequence) {
+  if (v->sequence > o->highest)
+    o->highest = v->sequence;
+  if (v->type == MODEL_EVENT && v->sequence > o->sequence) {
     // При переполнении кольца сохраняем новое событие и восстанавливаем
     // пропущенный участок по снимку.
-    ViewFrame *slot = &o->events[v.sequence % EVENT_WINDOW];
-    if (slot->sequence < v.sequence)
-      *slot = v;
+    ViewFrame *slot = &o->events[v->sequence % EVENT_WINDOW];
+    if (slot->sequence < v->sequence)
+      *slot = *v;
   }
-  return (v.type != SNAP_PART || SnapshotPart(o, &v)) && Flush(o, now);
+  return (v->type != SNAP_PART || SnapshotPart(o, v)) && Flush(o, now);
+}
+
+static bool ReceiveLate(void *context, const Datagram *packet, uint64_t now) {
+  ViewFrame view;
+  return !ViewDecode(&view, packet->data, packet->size) ||
+         ApplyFrame(context, &view, now);
 }
 
 static bool Resync(Observer *o, uint64_t now) {
@@ -140,7 +142,6 @@ static NetResult SubscriptionMessage(const Observer *o, int fd,
 }
 
 static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
-  struct pollfd ready = {.fd = fd, .events = POLLIN};
   while (!interrupted) {
     uint64_t now;
     if (!NetNow(&now))
@@ -168,50 +169,45 @@ static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
     uint64_t next = o->ready ? o->gapAt : o->retryAt;
     if (o->epoch && (!next || o->keepAt < next))
       next = o->keepAt;
-    int result = NetWait(&ready, 1, next && next < deadline ? next : deadline);
-    if (result < 0 && errno != EINTR)
-      break;
-    if (result <= 0)
-      continue;
-    if (ready.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-      errno = EIO;
-      break;
-    }
     Datagram packet;
-    NetResult received = NetReceive(fd, &packet);
+    NetResult received = NetReadPeer(fd, address, &packet,
+                                     next && next < deadline ? next : deadline);
     if (received == NET_ERROR)
       break;
-    if (received == NET_OK && NetSameAddress(&packet.peer, address)) {
-      Message reply;
-      if (ProtocolDecode(&reply, packet.data, packet.size) &&
-          reply.nonce == o->nonce) {
-        if (reply.type == STOP_NOTICE && !reply.session &&
-            (!o->epoch || o->epoch == reply.epoch)) {
-          o->epoch = reply.epoch;
-          o->stopping = true;
-          if (!ConfirmStop(fd, address, &reply, Receive, o))
-            return 1;
-          if (o->sequence < reply.body.stop.sequence)
-            fprintf(stderr,
-                    "Неполный журнал: последнее событие=%" PRIu64
-                    ", на сервере=%" PRIu64 "\n",
-                    o->sequence, reply.body.stop.sequence);
-          if (!PrintStop(&reply.body.stop))
-            return 1;
-          return StopStatus(reply.body.stop.reason, reply.body.stop.signo);
-        }
-        if (reply.type == UNSUB && o->epoch == reply.epoch)
-          return WriteText(STDOUT_FILENO, "Наблюдатель отключён сервером\n")
-                     ? 0
-                     : 1;
-        if (!o->epoch && reply.type == REJECT &&
-            reply.body.reason == WATCH_LIMIT) {
-          fprintf(stderr, "Лимит наблюдателей исчерпан\n");
-          return 2;
-        }
-      }
-      if (!NetNow(&now) || !Receive(o, &packet, now))
+    if (received != NET_OK)
+      continue;
+    ViewFrame view;
+    if (ViewDecode(&view, packet.data, packet.size)) {
+      if (!NetNow(&now) || !ApplyFrame(o, &view, now))
         break;
+      continue;
+    }
+
+    Message reply;
+    if (!ProtocolDecode(&reply, packet.data, packet.size) ||
+        reply.nonce != o->nonce)
+      continue;
+    if (reply.type == STOP_NOTICE && !reply.session &&
+        (!o->epoch || o->epoch == reply.epoch)) {
+      o->epoch = reply.epoch;
+      o->stopping = true;
+      if (!ConfirmStop(fd, address, &reply, ReceiveLate, o))
+        return 1;
+      if (o->sequence < reply.body.stop.sequence)
+        fprintf(stderr,
+                "Неполный журнал: последнее событие=%" PRIu64
+                ", на сервере=%" PRIu64 "\n",
+                o->sequence, reply.body.stop.sequence);
+      if (!PrintStop(&reply.body.stop))
+        return 1;
+      return StopStatus(reply.body.stop.reason, reply.body.stop.signo);
+    }
+    if (reply.type == UNSUB && o->epoch == reply.epoch)
+      return WriteText(STDOUT_FILENO, "Наблюдатель отключён сервером\n") ? 0
+                                                                         : 1;
+    if (!o->epoch && reply.type == REJECT && reply.body.reason == WATCH_LIMIT) {
+      fprintf(stderr, "Лимит наблюдателей исчерпан\n");
+      return 2;
     }
   }
   if (interrupted)
@@ -238,8 +234,8 @@ int main(int argc, char **argv) {
     perror("Открытие UDP-сокета");
     return 1;
   }
-  int flags = fcntl(STDOUT_FILENO, F_GETFL);
-  if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
+  int flags = OutputNonblocking();
+  if (flags < 0) {
     perror("stdout");
     (void)close(fd);
     return 1;
@@ -249,7 +245,7 @@ int main(int argc, char **argv) {
     (void)SubscriptionMessage(&observer, fd, &address, WATCH_BYE);
   if (close(fd) < 0 && !status)
     status = 1;
-  if (fcntl(STDOUT_FILENO, F_SETFL, flags) < 0 && !status)
+  if (!OutputRestore(flags) && !status)
     status = 1;
   return status;
 }

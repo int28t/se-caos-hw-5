@@ -76,3 +76,14 @@ bool WriteText(int fd, const char *text) {
   }
   return true;
 }
+
+int OutputNonblocking(void) {
+  int flags = fcntl(STDOUT_FILENO, F_GETFL);
+  if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0)
+    return -1;
+  return flags;
+}
+
+bool OutputRestore(int flags) {
+  return fcntl(STDOUT_FILENO, F_SETFL, flags) == 0;
+}

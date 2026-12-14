@@ -26,6 +26,8 @@ NetResult NetSend(int fd, const struct sockaddr_in *peer, const char *data,
                   size_t size);
 // NET_DROPPED означает, что пустая или усечённая датаграмма уже снята с сокета.
 NetResult NetReceive(int fd, Datagram *packet);
+NetResult NetReadPeer(int fd, const struct sockaddr_in *peer, Datagram *packet,
+                      uint64_t deadline);
 bool NetNow(uint64_t *now);
 extern volatile sig_atomic_t interrupted;
 bool NetSignals(void);

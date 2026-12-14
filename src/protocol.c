@@ -4,236 +4,203 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool Valid(const Message *m) {
-  const GeneratorConfig *g = &m->body.generator;
+static char *Word(char **rest) {
+  char *start = *rest;
+  if (!start)
+    return NULL;
+  char *space = strchr(start, ' ');
+  if (space)
+    *space++ = 0;
+  *rest = space;
+  return start;
+}
+
+static bool ReadNumber(char **rest, uint64_t limit, uint64_t *value) {
+  const char *word = Word(rest);
+  return word && Number(word, limit, value);
+}
+
+static const char *FrameHeader(const char *data, size_t size, char *text,
+                               char **rest) {
+  if (!size || size > NET_DATAGRAM_SIZE || memchr(data, 0, size))
+    return NULL;
+  memcpy(text, data, size);
+  text[size] = 0;
+  *rest = text;
+  return strcmp(Word(rest), "CR1") ? NULL : Word(rest);
+}
+
+static const char *const messageNames[] = {
+    [HELLO] = "HELLO",
+    [WELCOME] = "WELCOME",
+    [ARRIVE] = "ARRIVE",
+    [RESULT] = "RESULT",
+    [REJECT] = "REJECT",
+    [PING] = "PING",
+    [PONG] = "PONG",
+    [WATCH] = "WATCH",
+    [WATCH_KEEP] = "WATCH_KEEP",
+    [WATCH_BYE] = "WATCH_BYE",
+    [KICK] = "KICK",
+    [UNSUB] = "UNSUB",
+    [STOP_NOTICE] = "STOP",
+    [STOP_ACK] = "STOP_ACK",
+};
+
+typedef struct MessageFields {
+  char *next;
+  size_t available;
+  bool reading;
+} MessageFields;
+
+static bool AddField(MessageFields *f, const char *text, size_t length) {
+  if (length + 1 >= f->available)
+    return false;
+  *f->next++ = ' ';
+  memcpy(f->next, text, length);
+  f->next += length;
+  *f->next = 0;
+  f->available -= length + 1;
+  return true;
+}
+
+static bool Field(MessageFields *f, uint64_t *value, uint64_t min,
+                  uint64_t max) {
+  if (f->reading)
+    return ReadNumber(&f->next, max, value) && *value >= min;
+  if (*value < min || *value > max)
+    return false;
+  char text[20], *end = text + sizeof(text), *digit = end;
+  uint64_t n = *value;
+  do {
+    *--digit = (char)('0' + n % 10);
+    n /= 10;
+  } while (n);
+  return AddField(f, digit, (size_t)(end - digit));
+}
+
+static bool Id(MessageFields *f, uint64_t *value) {
+  return Field(f, value, 1, UINT64_MAX);
+}
+
+static bool SmallField(MessageFields *f, unsigned *value, unsigned min,
+                       unsigned max) {
+  uint64_t number = f->reading ? 0 : *value;
+  if (!Field(f, &number, min, max))
+    return false;
+  *value = (unsigned)number;
+  return true;
+}
+
+static bool Flag(MessageFields *f, bool *value) {
+  const char *word = f->next;
+  uint64_t flag = f->reading ? 0 : *value;
+  if (!Field(f, &flag, 0, 1) || (f->reading && word[1]))
+    return false;
+  *value = flag != 0;
+  return true;
+}
+
+static bool StreamField(MessageFields *f, char name[NAME_SIZE]) {
+  if (!f->reading)
+    return memchr(name, 0, NAME_SIZE) && ValidName(name) &&
+           AddField(f, name, strlen(name));
+  if (!f->next || !ValidName(f->next))
+    return false;
+  strcpy(name, f->next);
+  f->next = NULL;
+  return true;
+}
+
+static bool Transfer(MessageFields *f, Message *m) {
+  GeneratorConfig *g = &m->body.generator;
   switch (m->type) {
   case HELLO:
-    return m->nonce && memchr(m->body.stream, 0, sizeof(m->body.stream)) &&
-           ValidName(m->body.stream);
+    return Id(f, &m->nonce) && StreamField(f, m->body.stream);
   case WELCOME:
-    return m->nonce && m->epoch && m->session && g->index < MAX_STREAMS &&
-           g->rate <= 1000 && g->kind <= PEDESTRIAN &&
-           g->emergencyRate <= 1000 && g->tickMs && g->tickMs <= 60000;
-  case REJECT:
-    return m->nonce &&
-           (m->body.reason == UNKNOWN_STREAM || m->body.reason == STREAM_BUSY ||
-            m->body.reason == WATCH_LIMIT || m->body.reason == STREAM_DISABLED);
+    return Id(f, &m->nonce) && Id(f, &m->epoch) && Id(f, &m->session) &&
+           SmallField(f, &g->index, 0, MAX_STREAMS - 1) &&
+           SmallField(f, &g->seed, 0, UINT32_MAX) &&
+           SmallField(f, &g->rate, 0, 1000) &&
+           SmallField(f, &g->kind, 0, PEDESTRIAN) &&
+           SmallField(f, &g->emergencyRate, 0, 1000) &&
+           SmallField(f, &g->tickMs, 1, 60000);
+  case REJECT: {
+    uint64_t reason = f->reading ? 0 : (uint64_t)m->body.reason;
+    if (!Id(f, &m->nonce) ||
+        !Field(f, &reason, UNKNOWN_STREAM, STREAM_DISABLED))
+      return false;
+    m->body.reason = (RejectReason)reason;
+    return true;
+  }
   case WATCH:
-    return m->nonce && m->request;
+    return Id(f, &m->nonce) && Id(f, &m->request);
   case WATCH_KEEP:
   case WATCH_BYE:
   case UNSUB:
-    return m->nonce && m->epoch;
+    return Id(f, &m->nonce) && Id(f, &m->epoch);
   case KICK:
-    return m->epoch && m->session;
-  case STOP_NOTICE:
-    return m->epoch && m->nonce && m->body.stop.reason >= PERIOD &&
-           m->body.stop.reason <= UNREACHABLE &&
-           (m->body.stop.reason == SIGNAL ? (m->body.stop.signo == SIGINT ||
-                                             m->body.stop.signo == SIGTERM)
-                                          : !m->body.stop.signo);
+    return Id(f, &m->epoch) && Id(f, &m->session);
   case STOP_ACK:
-    return m->epoch && m->nonce;
+  case STOP_NOTICE: {
+    if (!Id(f, &m->epoch) || !Field(f, &m->session, 0, UINT64_MAX) ||
+        !Id(f, &m->nonce))
+      return false;
+    if (m->type == STOP_ACK)
+      return true;
+    StopNotice *stop = &m->body.stop;
+    uint64_t reason = f->reading ? 0 : (uint64_t)stop->reason;
+    if (!Field(f, &reason, PERIOD, UNREACHABLE) ||
+        !SmallField(f, &stop->signo, 0, UINT8_MAX) ||
+        !Field(f, &stop->sequence, 0, UINT64_MAX))
+      return false;
+    stop->reason = (Stop)reason;
+    return reason == SIGNAL ? stop->signo == SIGINT || stop->signo == SIGTERM
+                            : !stop->signo;
+  }
   case ARRIVE:
   case RESULT:
   case PING:
   case PONG:
-    return m->epoch && m->session && m->request;
+    return Id(f, &m->epoch) && Id(f, &m->session) && Id(f, &m->request) &&
+           (m->type == ARRIVE   ? Flag(f, &m->body.emergency)
+            : m->type == RESULT ? Flag(f, &m->body.accepted)
+                                : true);
   }
   return false;
 }
 
 bool ProtocolEncode(const Message *m, char *data, size_t capacity,
                     size_t *size) {
-  if (!capacity || !Valid(m))
+  unsigned type = (unsigned)m->type;
+  if (!capacity || type >= sizeof(messageNames) / sizeof(*messageNames))
     return false;
-  int n = -1;
-  switch (m->type) {
-  case HELLO:
-    n = snprintf(data, capacity, "CR1 HELLO %" PRIu64 " %s", m->nonce,
-                 m->body.stream);
-    break;
-  case WELCOME:
-    n = snprintf(
-        data, capacity,
-        "CR1 WELCOME %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u %u %u %u %u",
-        m->nonce, m->epoch, m->session, m->body.generator.index,
-        m->body.generator.seed, m->body.generator.rate, m->body.generator.kind,
-        m->body.generator.emergencyRate, m->body.generator.tickMs);
-    break;
-  case REJECT:
-    n = snprintf(data, capacity, "CR1 REJECT %" PRIu64 " %u", m->nonce,
-                 (unsigned)m->body.reason);
-    break;
-  case WATCH:
-    n = snprintf(data, capacity, "CR1 WATCH %" PRIu64 " %" PRIu64, m->nonce,
-                 m->request);
-    break;
-  case WATCH_KEEP:
-  case WATCH_BYE:
-  case UNSUB:
-    n = snprintf(data, capacity, "CR1 %s %" PRIu64 " %" PRIu64,
-                 m->type == WATCH_KEEP  ? "WATCH_KEEP"
-                 : m->type == WATCH_BYE ? "WATCH_BYE"
-                                        : "UNSUB",
-                 m->nonce, m->epoch);
-    break;
-  case KICK:
-    n = snprintf(data, capacity, "CR1 KICK %" PRIu64 " %" PRIu64, m->epoch,
-                 m->session);
-    break;
-  case STOP_NOTICE:
-    n = snprintf(data, capacity,
-                 "CR1 STOP %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u %" PRIu64,
-                 m->epoch, m->session, m->nonce, (unsigned)m->body.stop.reason,
-                 m->body.stop.signo, m->body.stop.sequence);
-    break;
-  case STOP_ACK:
-    n = snprintf(data, capacity,
-                 "CR1 STOP_ACK %" PRIu64 " %" PRIu64 " %" PRIu64, m->epoch,
-                 m->session, m->nonce);
-    break;
-  case PING:
-  case PONG:
-    n = snprintf(data, capacity, "CR1 %s %" PRIu64 " %" PRIu64 " %" PRIu64,
-                 m->type == PING ? "PING" : "PONG", m->epoch, m->session,
-                 m->request);
-    break;
-  case ARRIVE:
-  case RESULT:
-    n = snprintf(
-        data, capacity, "CR1 %s %" PRIu64 " %" PRIu64 " %" PRIu64 " %u",
-        m->type == ARRIVE ? "ARRIVE" : "RESULT", m->epoch, m->session,
-        m->request,
-        (unsigned)(m->type == ARRIVE ? m->body.emergency : m->body.accepted));
-    break;
-  }
-  if (n <= 0 || (size_t)n >= capacity || (size_t)n > NET_DATAGRAM_SIZE)
+  int n = snprintf(data, capacity, "CR1 %s", messageNames[type]);
+  if (n <= 0 || (size_t)n >= capacity)
     return false;
-  *size = (size_t)n;
-  return true;
-}
-
-static bool ReadWelcome(Message *m, char **tokens) {
-  const uint64_t limits[] = {MAX_STREAMS - 1, UINT32_MAX, 1000,
-                             PEDESTRIAN,      1000,       60000};
-  uint64_t values[sizeof(limits) / sizeof(*limits)];
-  if (!Number(tokens[2], UINT64_MAX, &m->nonce) ||
-      !Number(tokens[3], UINT64_MAX, &m->epoch) ||
-      !Number(tokens[4], UINT64_MAX, &m->session))
+  MessageFields fields = {.next = data + n, .available = capacity - (size_t)n};
+  Message copy = *m;
+  if (!Transfer(&fields, &copy) ||
+      (size_t)(fields.next - data) > NET_DATAGRAM_SIZE)
     return false;
-  for (size_t i = 0; i < sizeof(limits) / sizeof(*limits); ++i)
-    if (!Number(tokens[i + 5], limits[i], &values[i]))
-      return false;
-  m->type = WELCOME;
-  m->body.generator = (GeneratorConfig){.index = (unsigned)values[0],
-                                        .seed = (unsigned)values[1],
-                                        .rate = (unsigned)values[2],
-                                        .kind = (unsigned)values[3],
-                                        .emergencyRate = (unsigned)values[4],
-                                        .tickMs = (unsigned)values[5]};
+  *size = (size_t)(fields.next - data);
   return true;
 }
 
 bool ProtocolDecode(Message *m, const char *data, size_t size) {
-  if (!size || size > NET_DATAGRAM_SIZE || memchr(data, 0, size))
+  char text[NET_DATAGRAM_SIZE + 1], *rest;
+  const char *kind = FrameHeader(data, size, text, &rest);
+  if (!kind)
     return false;
-  char text[NET_DATAGRAM_SIZE + 1];
-  memcpy(text, data, size);
-  text[size] = 0;
-  char *tokens[11], *word = text;
-  unsigned count = 0;
-  for (;;) {
-    if (!*word || count == sizeof(tokens) / sizeof(*tokens))
-      return false;
-    tokens[count++] = word;
-    char *space = strchr(word, ' ');
-    if (!space)
-      break;
-    *space = 0;
-    if (!*word)
-      return false;
-    word = space + 1;
-  }
-  if (count < 4 || strcmp(tokens[0], "CR1"))
+  unsigned type = 0;
+  while (type < sizeof(messageNames) / sizeof(*messageNames) &&
+         strcmp(kind, messageNames[type]))
+    ++type;
+  if (type == sizeof(messageNames) / sizeof(*messageNames))
     return false;
-  Message parsed = {0};
-  if (count == 4 && !strcmp(tokens[1], "HELLO")) {
-    if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) || !ValidName(tokens[3]))
-      return false;
-    parsed.type = HELLO;
-    strcpy(parsed.body.stream, tokens[3]);
-  } else if (count == 11 && !strcmp(tokens[1], "WELCOME")) {
-    if (!ReadWelcome(&parsed, tokens))
-      return false;
-  } else if (count == 4 && !strcmp(tokens[1], "REJECT")) {
-    uint64_t reason;
-    if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) ||
-        !Number(tokens[3], STREAM_DISABLED, &reason))
-      return false;
-    parsed.type = REJECT;
-    parsed.body.reason = (RejectReason)reason;
-  } else if (count == 4 && !strcmp(tokens[1], "WATCH")) {
-    if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) ||
-        !Number(tokens[3], UINT64_MAX, &parsed.request))
-      return false;
-    parsed.type = WATCH;
-  } else if (count == 4 &&
-             (!strcmp(tokens[1], "WATCH_KEEP") ||
-              !strcmp(tokens[1], "WATCH_BYE") || !strcmp(tokens[1], "UNSUB"))) {
-    if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) ||
-        !Number(tokens[3], UINT64_MAX, &parsed.epoch))
-      return false;
-    parsed.type = !strcmp(tokens[1], "WATCH_KEEP")  ? WATCH_KEEP
-                  : !strcmp(tokens[1], "WATCH_BYE") ? WATCH_BYE
-                                                    : UNSUB;
-  } else if (count == 4 && !strcmp(tokens[1], "KICK")) {
-    if (!Number(tokens[2], UINT64_MAX, &parsed.epoch) ||
-        !Number(tokens[3], UINT64_MAX, &parsed.session))
-      return false;
-    parsed.type = KICK;
-  } else if ((count == 8 && !strcmp(tokens[1], "STOP")) ||
-             (count == 5 && !strcmp(tokens[1], "STOP_ACK"))) {
-    if (!Number(tokens[2], UINT64_MAX, &parsed.epoch) ||
-        !Number(tokens[3], UINT64_MAX, &parsed.session) ||
-        !Number(tokens[4], UINT64_MAX, &parsed.nonce))
-      return false;
-    parsed.type = count == 5 ? STOP_ACK : STOP_NOTICE;
-    if (parsed.type == STOP_NOTICE) {
-      uint64_t reason, signo;
-      if (!Number(tokens[5], UNREACHABLE, &reason) ||
-          !Number(tokens[6], UINT8_MAX, &signo) ||
-          !Number(tokens[7], UINT64_MAX, &parsed.body.stop.sequence))
-        return false;
-      parsed.body.stop.reason = (Stop)reason;
-      parsed.body.stop.signo = (unsigned)signo;
-    }
-  } else {
-    if (count == 5 && !strcmp(tokens[1], "PING"))
-      parsed.type = PING;
-    else if (count == 5 && !strcmp(tokens[1], "PONG"))
-      parsed.type = PONG;
-    else if (count == 6 && !strcmp(tokens[1], "ARRIVE"))
-      parsed.type = ARRIVE;
-    else if (count == 6 && !strcmp(tokens[1], "RESULT"))
-      parsed.type = RESULT;
-    else
-      return false;
-    if (!Number(tokens[2], UINT64_MAX, &parsed.epoch) ||
-        !Number(tokens[3], UINT64_MAX, &parsed.session) ||
-        !Number(tokens[4], UINT64_MAX, &parsed.request))
-      return false;
-    if (count == 6) {
-      uint64_t flag;
-      if (strlen(tokens[5]) != 1 || !Number(tokens[5], 1, &flag))
-        return false;
-      if (parsed.type == ARRIVE)
-        parsed.body.emergency = flag != 0;
-      else
-        parsed.body.accepted = flag != 0;
-    }
-  }
-  if (!Valid(&parsed))
+  Message parsed = {.type = (MessageType)type};
+  MessageFields fields = {.next = rest, .reading = true};
+  if (!Transfer(&fields, &parsed) || fields.next)
     return false;
   *m = parsed;
   return true;
@@ -259,13 +226,21 @@ static bool LineText(const char *text, size_t size, size_t capacity) {
   return true;
 }
 
+static bool CheckedText(const char *text, size_t capacity) {
+  const char *end = memchr(text, 0, capacity);
+  return end && LineText(text, (size_t)(end - text), capacity);
+}
+
+static NetResult SendLine(int fd, const struct sockaddr_in *peer,
+                          const char *text, int length) {
+  if (length > 0 && length < NET_DATAGRAM_SIZE)
+    return NetSend(fd, peer, text, (size_t)length);
+  errno = EINVAL;
+  return NET_ERROR;
+}
+
 static bool ViewValid(const ViewFrame *v) {
   if (!v->nonce || !v->epoch)
-    return false;
-  if (v->type == WATERMARK)
-    return true;
-  const char *end = memchr(v->text, 0, sizeof(v->text));
-  if (!end || !LineText(v->text, (size_t)(end - v->text), sizeof(v->text)))
     return false;
   switch (v->type) {
   case SNAP_PART:
@@ -273,7 +248,7 @@ static bool ViewValid(const ViewFrame *v) {
   case MODEL_EVENT:
     return v->sequence && v->stream >= -1 && v->stream < MAX_STREAMS;
   case WATERMARK:
-    break;
+    return true;
   }
   return false;
 }
@@ -281,7 +256,8 @@ static bool ViewValid(const ViewFrame *v) {
 NetResult ViewSend(int fd, const struct sockaddr_in *peer, const ViewFrame *v) {
   char text[NET_DATAGRAM_SIZE];
   int n = -1;
-  if (ViewValid(v)) {
+  if (ViewValid(v) &&
+      (v->type == WATERMARK || CheckedText(v->text, sizeof(v->text)))) {
     switch (v->type) {
     case SNAP_PART:
       n = snprintf(text, sizeof(text),
@@ -304,38 +280,14 @@ NetResult ViewSend(int fd, const struct sockaddr_in *peer, const ViewFrame *v) {
       break;
     }
   }
-  if (n <= 0 || (size_t)n >= sizeof(text)) {
-    errno = EINVAL;
-    return NET_ERROR;
-  }
-  return NetSend(fd, peer, text, (size_t)n);
-}
-
-static char *Word(char **rest) {
-  char *start = *rest;
-  if (!start)
-    return NULL;
-  char *space = strchr(start, ' ');
-  if (space)
-    *space++ = 0;
-  *rest = space;
-  return start;
-}
-
-static bool ReadNumber(char **rest, uint64_t limit, uint64_t *value) {
-  const char *word = Word(rest);
-  return word && Number(word, limit, value);
+  return SendLine(fd, peer, text, n);
 }
 
 bool ViewDecode(ViewFrame *v, const char *data, size_t size) {
-  if (!size || size > NET_DATAGRAM_SIZE || memchr(data, 0, size))
+  char text[NET_DATAGRAM_SIZE + 1], *rest;
+  const char *kind = FrameHeader(data, size, text, &rest);
+  if (!kind)
     return false;
-  char text[NET_DATAGRAM_SIZE + 1], *rest = text;
-  memcpy(text, data, size);
-  text[size] = 0;
-  if (strcmp(Word(&rest), "CR1") || !rest)
-    return false;
-  const char *kind = Word(&rest);
   ViewFrame parsed = {0};
   if (!ReadNumber(&rest, UINT64_MAX, &parsed.nonce) ||
       !ReadNumber(&rest, UINT64_MAX, &parsed.epoch) ||
@@ -404,44 +356,44 @@ NetResult ControlSend(int fd, const struct sockaddr_in *peer,
       break;
     }
   }
-  if (n <= 0 || (size_t)n >= sizeof(text)) {
-    errno = EINVAL;
-    return NET_ERROR;
-  }
-  return NetSend(fd, peer, text, (size_t)n);
+  return SendLine(fd, peer, text, n);
 }
 
 NetResult ControlRespond(int fd, const struct sockaddr_in *peer,
                          const ControlReply *reply) {
   char text[NET_DATAGRAM_SIZE];
-  const char *end = memchr(reply->text, 0, sizeof(reply->text));
-  if (!reply->request || !end ||
-      !LineText(reply->text, (size_t)(end - reply->text),
-                sizeof(reply->text))) {
-    errno = EINVAL;
-    return NET_ERROR;
-  }
-  int n = snprintf(text, sizeof(text), "CR1 CTL_RESULT %" PRIu64 " %u %s",
-                   reply->request, (unsigned)reply->failed, reply->text);
-  if (n <= 0 || (size_t)n >= sizeof(text)) {
-    errno = EINVAL;
-    return NET_ERROR;
-  }
-  return NetSend(fd, peer, text, (size_t)n);
+  int n = -1;
+  if (reply->request && CheckedText(reply->text, sizeof(reply->text)))
+    n = snprintf(text, sizeof(text), "CR1 CTL_RESULT %" PRIu64 " %u %s",
+                 reply->request, (unsigned)reply->failed, reply->text);
+  return SendLine(fd, peer, text, n);
 }
 
 static char *ControlHeader(const Datagram *packet, const char *type, char *text,
                            uint64_t *request) {
-  if (!packet->size || packet->size > sizeof(packet->data) ||
-      memchr(packet->data, 0, packet->size))
-    return NULL;
-  memcpy(text, packet->data, packet->size);
-  text[packet->size] = 0;
-  char *rest = text;
-  if (strcmp(Word(&rest), "CR1") || !rest || strcmp(Word(&rest), type) ||
-      !ReadNumber(&rest, UINT64_MAX, request) || !*request)
+  char *rest;
+  const char *kind = FrameHeader(packet->data, packet->size, text, &rest);
+  if (!kind || strcmp(kind, type) || !ReadNumber(&rest, UINT64_MAX, request) ||
+      !*request)
     return NULL;
   return rest;
+}
+
+bool ControlParse(ControlCommand *command, const char *action,
+                  const char *arg) {
+  if (!strcmp(action, "list") && !arg) {
+    command->action = CTL_LIST;
+  } else if ((!strcmp(action, "off") || !strcmp(action, "on")) && arg &&
+             ValidName(arg)) {
+    command->action = !strcmp(action, "off") ? CTL_OFF : CTL_ON;
+    strcpy(command->stream, arg);
+  } else if (!strcmp(action, "unwatch") && arg &&
+             Number(arg, UINT64_MAX, &command->nonce) && command->nonce) {
+    command->action = CTL_UNWATCH;
+  } else {
+    return false;
+  }
+  return true;
 }
 
 bool ControlDecode(ControlCommand *command, const Datagram *packet) {
@@ -449,20 +401,8 @@ bool ControlDecode(ControlCommand *command, const Datagram *packet) {
   ControlCommand parsed = {0};
   char *rest = ControlHeader(packet, "CTL", text, &parsed.request);
   const char *action = Word(&rest);
-  if (!action)
+  if (!action || !ControlParse(&parsed, action, rest))
     return false;
-  if (!strcmp(action, "list") && !rest) {
-    parsed.action = CTL_LIST;
-  } else if ((!strcmp(action, "off") || !strcmp(action, "on")) && rest &&
-             ValidName(rest)) {
-    parsed.action = !strcmp(action, "off") ? CTL_OFF : CTL_ON;
-    strcpy(parsed.stream, rest);
-  } else if (!strcmp(action, "unwatch") && rest &&
-             Number(rest, UINT64_MAX, &parsed.nonce) && parsed.nonce) {
-    parsed.action = CTL_UNWATCH;
-  } else {
-    return false;
-  }
   *command = parsed;
   return true;
 }
