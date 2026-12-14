@@ -5,10 +5,13 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define STARTUP_TIMEOUT (10000 * NS)
+#define MAX_OBSERVERS 8
 #define WATCH_HEARTBEAT (250 * NS)
+#define WATCH_LEASE (1500 * NS)
 #define SNAP_INTERVAL (50 * NS)
 
 typedef struct Worker {
@@ -21,13 +24,13 @@ typedef struct Worker {
 typedef struct Subscriber {
   struct sockaddr_in address;
   Snapshot snapshot;
-  uint64_t nonce, request, markAt, snapshotAt;
+  uint64_t nonce, request, markAt, snapshotAt, expires;
 } Subscriber;
 
 typedef struct Server {
   Model model;
   Worker workers[MAX_STREAMS];
-  Subscriber subscriber;
+  Subscriber subscribers[MAX_OBSERVERS];
   uint64_t epoch, start;
   int fd;
   bool started, failed;
@@ -40,7 +43,6 @@ static void Event(void *context, int stream, uint64_t sequence, uint64_t now,
     return;
   ViewFrame v = {.type = MODEL_EVENT,
                  .epoch = s->epoch,
-                 .nonce = s->subscriber.nonce,
                  .sequence = sequence,
                  .now = now,
                  .stream = stream};
@@ -54,22 +56,27 @@ static void Event(void *context, int stream, uint64_t sequence, uint64_t now,
     s->failed = true;
     return;
   }
-  if (v.nonce)
-    (void)ViewSend(s->fd, &s->subscriber.address, &v);
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
+    const Subscriber *sub = &s->subscribers[i];
+    if (sub->nonce) {
+      v.nonce = sub->nonce;
+      (void)ViewSend(s->fd, &sub->address, &v);
+    }
+  }
 }
 
-static void Part(const Server *s, ViewFrame *v, const char *format, ...) {
+static void Part(int fd, const Subscriber *sub, ViewFrame *v,
+                 const char *format, ...) {
   va_list args;
   va_start(args, format);
   int n = vsnprintf(v->text, sizeof(v->text), format, args);
   va_end(args);
   if (n > 0 && (size_t)n < sizeof(v->text))
-    (void)ViewSend(s->fd, &s->subscriber.address, v);
+    (void)ViewSend(fd, &sub->address, v);
   ++v->part;
 }
 
-static void SendSnapshot(const Server *s) {
-  const Subscriber *sub = &s->subscriber;
+static void SendSnapshot(const Server *s, const Subscriber *sub) {
   const Config *c = &s->model.cfg;
   const Snapshot *view = &sub->snapshot;
   ViewFrame v = {.type = SNAP_PART,
@@ -79,23 +86,23 @@ static void SendSnapshot(const Server *s) {
                  .now = view->now,
                  .request = sub->request,
                  .count = 2 + 2 * view->count + c->phaseCount};
-  Part(s, &v, "META TIMING %u %u %u %u", c->tickMs, c->minGreen, c->maxGreen,
-       c->clearance);
+  Part(s->fd, sub, &v, "META TIMING %u %u %u %u", c->tickMs, c->minGreen,
+       c->maxGreen, c->clearance);
   for (unsigned i = 0; i < view->count; ++i) {
     const Stream *f = &c->streams[i];
-    Part(s, &v, "META STREAM %u %s %u %u %u %u %u %" PRIu32, i, f->name,
-         (unsigned)f->kind, (unsigned)f->direction, (unsigned)f->maneuver,
-         f->capacity, f->crossingTicks, c->conflicts[i]);
+    Part(s->fd, sub, &v, "META STREAM %u %s %u %u %u %u %u %" PRIu32, i,
+         f->name, (unsigned)f->kind, (unsigned)f->direction,
+         (unsigned)f->maneuver, f->capacity, f->crossingTicks, c->conflicts[i]);
   }
   for (unsigned i = 0; i < c->phaseCount; ++i)
-    Part(s, &v, "META PHASE %u %s %" PRIu32, i, c->phases[i].name,
+    Part(s->fd, sub, &v, "META PHASE %u %s %" PRIu32, i, c->phases[i].name,
          c->phases[i].mask);
-  Part(s, &v, "STATE %u %u %u %u %" PRIu64 " %u", view->phase,
+  Part(s->fd, sub, &v, "STATE %u %u %u %u %" PRIu64 " %u", view->phase,
        (unsigned)view->state, view->signals, view->active, view->passed,
        (unsigned)view->stop);
   for (unsigned i = 0; i < view->count; ++i) {
     const FlowView *f = &view->flows[i];
-    Part(s, &v,
+    Part(s->fd, sub, &v,
          "FLOW %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
          " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u",
          i, f->queued, f->headId, f->activeId, f->leaveAt, f->arrived,
@@ -103,19 +110,57 @@ static void SendSnapshot(const Server *s) {
   }
 }
 
+static void Expire(Server *s, uint64_t now) {
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i)
+    if (s->subscribers[i].nonce && now >= s->subscribers[i].expires)
+      s->subscribers[i].nonce = 0;
+}
+
+static Subscriber *Watcher(Server *s, const struct sockaddr_in *address,
+                           uint64_t nonce) {
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
+    Subscriber *sub = &s->subscribers[i];
+    if (sub->nonce == nonce && NetSameAddress(&sub->address, address))
+      return sub;
+  }
+  return NULL;
+}
+
+static Subscriber *Subscribe(Server *s, const struct sockaddr_in *address,
+                             uint64_t nonce, uint64_t now) {
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
+    Subscriber *sub = &s->subscribers[i];
+    if (!sub->nonce) {
+      *sub = (Subscriber){
+          .address = *address, .nonce = nonce, .markAt = now + WATCH_HEARTBEAT};
+      return sub;
+    }
+  }
+  Message reply = {.type = REJECT, .nonce = nonce, .body.reason = WATCH_LIMIT};
+  (void)ProtocolSend(s->fd, address, &reply);
+  return NULL;
+}
+
 static void Watch(Server *s, const struct sockaddr_in *address,
                   const Message *m, uint64_t now) {
-  Subscriber *sub = &s->subscriber;
-  if (sub->nonce &&
-      (sub->nonce != m->nonce || !NetSameAddress(&sub->address, address)))
+  Expire(s, now);
+  Subscriber *sub = Watcher(s, address, m->nonce);
+  if (m->type != WATCH) {
+    if (!sub || m->epoch != s->epoch)
+      return;
+    if (m->type == WATCH_BYE)
+      sub->nonce = 0;
+    else
+      sub->expires = now + WATCH_LEASE;
     return;
-  if (m->request < sub->request || now < sub->snapshotAt)
-    return;
-  if (!sub->nonce) {
-    sub->address = *address;
-    sub->nonce = m->nonce;
-    sub->markAt = now + WATCH_HEARTBEAT;
   }
+  if (!sub && m->request == 1)
+    sub = Subscribe(s, address, m->nonce, now);
+  if (!sub || m->request < sub->request)
+    return;
+  sub->expires = now + WATCH_LEASE;
+  if (now < sub->snapshotAt)
+    return;
   // Повтор запроса досылает части того же снимка, даже если модель
   // продвинулась.
   if (m->request > sub->request) {
@@ -123,19 +168,27 @@ static void Watch(Server *s, const struct sockaddr_in *address,
     ModelSnapshot(&s->model, &sub->snapshot);
   }
   sub->snapshotAt = now + SNAP_INTERVAL;
-  SendSnapshot(s);
+  SendSnapshot(s, sub);
 }
 
-static void Mark(Server *s, uint64_t now) {
-  Subscriber *sub = &s->subscriber;
-  if (!sub->nonce || now < sub->markAt)
-    return;
-  ViewFrame v = {.type = WATERMARK,
-                 .nonce = sub->nonce,
-                 .epoch = s->epoch,
-                 .sequence = s->model.sequence};
-  (void)ViewSend(s->fd, &sub->address, &v);
-  sub->markAt = now + WATCH_HEARTBEAT;
+static uint64_t Mark(Server *s, uint64_t now, uint64_t deadline) {
+  ViewFrame v = {
+      .type = WATERMARK, .epoch = s->epoch, .sequence = s->model.sequence};
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
+    Subscriber *sub = &s->subscribers[i];
+    if (!sub->nonce)
+      continue;
+    if (now >= sub->markAt) {
+      v.nonce = sub->nonce;
+      (void)ViewSend(s->fd, &sub->address, &v);
+      sub->markAt = now + WATCH_HEARTBEAT;
+    }
+    if (sub->markAt < deadline)
+      deadline = sub->markAt;
+    if (sub->expires < deadline)
+      deadline = sub->expires;
+  }
+  return deadline;
 }
 
 static void Welcome(const Server *s, int fd, unsigned i) {
@@ -224,6 +277,13 @@ static void Request(Server *s, int fd, const struct sockaddr_in *address,
   (void)ProtocolSend(fd, address, &w->reply);
 }
 
+static bool PeerError(int error) {
+  return error == ECONNREFUSED || error == ECONNRESET ||
+         error == EHOSTUNREACH || error == ENETUNREACH || error == ENETDOWN ||
+         error == ETIMEDOUT || error == EMSGSIZE || error == ENOBUFS ||
+         error == EPROTO || error == EACCES;
+}
+
 static bool Receive(Server *s, int fd) {
   // Даже непрерывный входящий трафик регулярно уступает время модели.
   for (unsigned i = 0; i < 32 && !interrupted && !s->failed && !s->model.stop;
@@ -233,7 +293,7 @@ static bool Receive(Server *s, int fd) {
     if (result == NET_AGAIN)
       break;
     if (result == NET_ERROR)
-      return false;
+      return PeerError(errno);
     Message m;
     if (result != NET_OK || !ProtocolDecode(&m, packet.data, packet.size))
       continue;
@@ -244,7 +304,7 @@ static bool Receive(Server *s, int fd) {
       Register(s, fd, &packet.peer, &m, now);
     else if (m.type == ARRIVE || m.type == PING)
       Request(s, fd, &packet.peer, &m, now);
-    else if (m.type == WATCH)
+    else if (m.type == WATCH || m.type == WATCH_KEEP || m.type == WATCH_BYE)
       Watch(s, &packet.peer, &m, now);
   }
   return true;
@@ -270,12 +330,32 @@ static uint64_t ModelWakeAt(const Server *s) {
   return s->start + next;
 }
 
+static bool SocketReady(int fd, short events) {
+  if (events & (POLLHUP | POLLNVAL)) {
+    errno = EIO;
+    return false;
+  }
+  if (events & POLLERR) {
+    // Асинхронная ошибка ранее отправленного UDP-пакета относится к адресату.
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0)
+      return false;
+    if (error && !PeerError(error)) {
+      errno = error;
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool Run(Server *s, int fd) {
   struct pollfd ready = {.fd = fd, .events = POLLIN};
   while (!s->failed && !s->model.stop && !interrupted) {
     uint64_t now;
     if (!NetNow(&now))
       return false;
+    Expire(s, now);
     if (s->started)
       ModelAdvance(&s->model, now - s->start);
     else if (now >= s->epoch + STARTUP_TIMEOUT) {
@@ -284,22 +364,14 @@ static bool Run(Server *s, int fd) {
     }
     if (s->failed || s->model.stop || interrupted)
       break;
-    Mark(s, now);
     uint64_t deadline =
         s->started ? ModelWakeAt(s) : s->epoch + STARTUP_TIMEOUT;
-    if (s->subscriber.nonce && s->subscriber.markAt < deadline)
-      deadline = s->subscriber.markAt;
-    int result = NetWait(&ready, 1, deadline);
+    int result = NetWait(&ready, 1, Mark(s, now, deadline));
     if (result < 0 && errno != EINTR)
       return false;
-    if (result > 0) {
-      if (ready.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        errno = EIO;
-        return false;
-      }
-      if (!Receive(s, fd))
-        return false;
-    }
+    if (result > 0 && (!SocketReady(fd, ready.revents) ||
+                       ((ready.revents & POLLIN) && !Receive(s, fd))))
+      return false;
   }
   return true;
 }

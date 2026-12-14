@@ -16,9 +16,13 @@ static bool Valid(const Message *m) {
            g->emergencyRate <= 1000 && g->tickMs && g->tickMs <= 60000;
   case REJECT:
     return m->nonce &&
-           (m->body.reason == UNKNOWN_STREAM || m->body.reason == STREAM_BUSY);
+           (m->body.reason == UNKNOWN_STREAM || m->body.reason == STREAM_BUSY ||
+            m->body.reason == WATCH_LIMIT);
   case WATCH:
     return m->nonce && m->request;
+  case WATCH_KEEP:
+  case WATCH_BYE:
+    return m->nonce && m->epoch;
   case ARRIVE:
   case RESULT:
   case PING:
@@ -53,6 +57,12 @@ bool ProtocolEncode(const Message *m, char *data, size_t capacity,
   case WATCH:
     n = snprintf(data, capacity, "CR1 WATCH %" PRIu64 " %" PRIu64, m->nonce,
                  m->request);
+    break;
+  case WATCH_KEEP:
+  case WATCH_BYE:
+    n = snprintf(data, capacity, "CR1 %s %" PRIu64 " %" PRIu64,
+                 m->type == WATCH_KEEP ? "WATCH_KEEP" : "WATCH_BYE", m->nonce,
+                 m->epoch);
     break;
   case PING:
   case PONG:
@@ -130,7 +140,7 @@ bool ProtocolDecode(Message *m, const char *data, size_t size) {
   } else if (count == 4 && !strcmp(tokens[1], "REJECT")) {
     uint64_t reason;
     if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) ||
-        !Number(tokens[3], STREAM_BUSY, &reason))
+        !Number(tokens[3], WATCH_LIMIT, &reason))
       return false;
     parsed.type = REJECT;
     parsed.body.reason = (RejectReason)reason;
@@ -139,6 +149,12 @@ bool ProtocolDecode(Message *m, const char *data, size_t size) {
         !Number(tokens[3], UINT64_MAX, &parsed.request))
       return false;
     parsed.type = WATCH;
+  } else if (count == 4 && (!strcmp(tokens[1], "WATCH_KEEP") ||
+                            !strcmp(tokens[1], "WATCH_BYE"))) {
+    if (!Number(tokens[2], UINT64_MAX, &parsed.nonce) ||
+        !Number(tokens[3], UINT64_MAX, &parsed.epoch))
+      return false;
+    parsed.type = !strcmp(tokens[1], "WATCH_KEEP") ? WATCH_KEEP : WATCH_BYE;
   } else {
     if (count == 5 && !strcmp(tokens[1], "PING"))
       parsed.type = PING;

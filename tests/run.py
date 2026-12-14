@@ -63,6 +63,10 @@ def finish(job, expected):
     return stdout
 
 
+def events(text):
+    return [line for line in text.splitlines() if line.startswith('EVENT ')]
+
+
 def scenarios(stack, build, directory):
     config = '''ticks 220
 tick_ms 10
@@ -260,6 +264,9 @@ phase cars A
             if address != session.address:
                 watcher = address
                 _, kind, _, number = data.split()
+                if kind in (b'WATCH_KEEP', b'WATCH_BYE'):
+                    relay.sendto(data, session.address)
+                    continue
                 assert kind == b'WATCH', data
                 number = int(number)
                 requests_seen.add(number)
@@ -295,9 +302,6 @@ phase cars A
             worker[0].terminate()
         finish(worker, 143)
 
-    def events(text):
-        return [line for line in text.splitlines() if line.startswith('EVENT ')]
-
     assert 'META TIMING 20' in output and 'META STREAM 0 A' in output
     assert 'META PHASE 0 cars 1' in output and 'STATE 0 0 0 0 0 0' in output
     assert 'FLOW 0 0 0 0 0 0 0 0 0 0 0' in output
@@ -328,8 +332,134 @@ def observer(stack, build, directory):
         observer_case(stack, build, path, faults)
 
 
+def wait_output(job, predicate):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        output = job[1].read_text(errors='replace')
+        if predicate(output):
+            return output
+        assert job[0].poll() is None, (job[2].read_text(), output[-1000:])
+        time.sleep(0.01)
+    raise AssertionError((job[2].read_text(), output[-1000:]))
+
+
+def simultaneous_observers(stack, build, directory, config):
+    session = Session(stack, build, directory, config)
+    first = session.start('observer', 'first', session.address)
+    wait_output(first, lambda text: 'SNAP_END 0\n' in text)
+    worker = session.client('worker', 'A')
+    wait_output(first, lambda text: 'Выход:' in text)
+    second = session.start('observer', 'second', session.address)
+    second_output = wait_output(second, lambda text: len(events(text)) >= 3)
+    assert 'SNAP_BEGIN 0 ' not in second_output
+    second[0].terminate()
+    second_output = finish(second, 143)
+    last_seen = int(events(second_output)[-1].split()[1])
+    wait_output(first, lambda text: len(events(text)) > last_seen)
+
+    third = session.start('observer', 'returned', session.address)
+    third_output = wait_output(third, lambda text: len(events(text)) >= 3)
+    snapshot = next(line for line in third_output.splitlines() if line.startswith('SNAP_BEGIN '))
+    assert int(snapshot.split()[1]) > last_seen, snapshot
+    session.server[0].terminate()
+    server_output = finish(session.server, 143)
+    for watcher in (first, third):
+        wait_output(watcher, lambda text: 'ИТОГО:' in text)
+        watcher[0].terminate()
+    full_output = finish(first, 143)
+    assert events(full_output) == events(server_output)
+    assert verify(full_output, config)['passed'] > 0
+    assert events(finish(third, 143))[-1] == events(full_output)[-1]
+    worker[0].terminate()
+    finish(worker, 143)
+
+
+def watched(peer, server, nonce, request=1):
+    peer.sendto(f'CR1 WATCH {nonce} {request}'.encode(), server)
+    deadline = time.monotonic() + 0.1
+    while time.monotonic() < deadline:
+        peer.settimeout(max(0.001, deadline - time.monotonic()))
+        try:
+            data, address = peer.recvfrom(1024)
+        except socket.timeout:
+            return None
+        assert address == server
+        fields = data.split(maxsplit=9)
+        if fields[1] == b'SNAP' and int(fields[2]) == nonce and int(fields[5]) == request:
+            return int(fields[3])
+        if fields[1] == b'REJECT' and int(fields[2]) == nonce:
+            assert fields[3] == b'3', data
+            return 0
+    return None
+
+
+def subscription_limit(stack, build, directory, config):
+    session = Session(stack, build, directory, config)
+    peers = [(stack.enter_context(bound_socket()), n) for n in range(1, 9)]
+    with bound_socket() as extra, bound_socket() as returned:
+        deadline = time.monotonic() + 4
+        epoch = None
+        while epoch is None and time.monotonic() < deadline:
+            epoch = watched(peers[0][0], session.address, peers[0][1])
+        assert epoch
+        for peer, nonce in peers[1:]:
+            assert watched(peer, session.address, nonce) == epoch
+        worker = session.client('worker', 'A')
+        assert watched(extra, session.address, 9) == 0
+
+        # Чужой адрес и эпоха предыдущего запуска не подходят для WATCH_BYE.
+        extra.sendto(f'CR1 WATCH_BYE 1 {epoch}'.encode(), session.address)
+        peers[0][0].sendto(f'CR1 WATCH_BYE 1 {epoch + 1}'.encode(), session.address)
+        assert watched(extra, session.address, 9) == 0
+        peers[0][0].sendto(f'CR1 WATCH_BYE 1 {epoch}'.encode(), session.address)
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if watched(extra, session.address, 9) == epoch:
+                break
+        else:
+            raise AssertionError('WATCH_BYE не освободил место')
+
+        vanished, nonce = peers[1]
+        assert vanished.getsockname()[1] != returned.getsockname()[1]
+        vanished.sendto(f'CR1 WATCH_KEEP {nonce} {epoch}'.encode(), session.address)
+        assert watched(returned, session.address, 10) == 0
+        vanished.close()
+        survivors = [*peers[2:], (extra, 9)]
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            for peer, nonce in survivors:
+                peer.sendto(f'CR1 WATCH_KEEP {nonce} {epoch}'.encode(), session.address)
+            if watched(returned, session.address, 10) == epoch:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError('Место пропавшего наблюдателя не освободилось')
+        assert watched(extra, session.address, 9, request=2) == epoch
+        assert watched(peers[2][0], session.address, 3, request=2) == epoch
+    session.server[0].terminate()
+    assert verify(finish(session.server, 143), config)['passed'] > 0
+    worker[0].terminate()
+    finish(worker, 143)
+
+
+def observers(stack, build, directory):
+    config = '''ticks 0
+target 0
+tick_ms 20
+strategy fixed
+min_green 2
+max_green 4
+stream A car north straight 3 2 1000
+phase cars A
+'''
+    for check in (simultaneous_observers, subscription_limit):
+        path = directory / check.__name__
+        path.mkdir()
+        check(stack, build, path, config)
+
+
 if __name__ == '__main__':
     suite = {'scenarios': scenarios, 'requests': requests, 'boundaries': boundaries,
-             'observer': observer}[sys.argv[2]]
+             'observer': observer, 'observers': observers}[sys.argv[2]]
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         suite(stack, Path(sys.argv[1]), Path(directory))

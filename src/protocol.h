@@ -12,9 +12,15 @@ typedef enum MessageType {
   REJECT,
   PING,
   PONG,
-  WATCH
+  WATCH,
+  WATCH_KEEP,
+  WATCH_BYE
 } MessageType;
-typedef enum RejectReason { UNKNOWN_STREAM = 1, STREAM_BUSY } RejectReason;
+typedef enum RejectReason {
+  UNKNOWN_STREAM = 1,
+  STREAM_BUSY,
+  WATCH_LIMIT
+} RejectReason;
 typedef struct GeneratorConfig {
   unsigned index, seed, rate, kind, emergencyRate, tickMs;
 } GeneratorConfig;

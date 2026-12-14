@@ -10,6 +10,7 @@
 #define RETRY (120 * NS)
 #define GAP_DELAY (40 * NS)
 #define TIMEOUT (3000 * NS)
+#define KEEP_INTERVAL (250 * NS)
 
 typedef struct Assembly {
   char lines[VIEW_PARTS][VIEW_TEXT_SIZE];
@@ -21,7 +22,7 @@ typedef struct Observer {
   Assembly snap;
   ViewFrame events[EVENT_WINDOW];
   uint64_t nonce, epoch, request, sequence, highest;
-  uint64_t last, retryAt, snapshotSince, gapAt;
+  uint64_t last, retryAt, snapshotSince, gapAt, keepAt;
   bool ready;
 } Observer;
 
@@ -126,6 +127,16 @@ static bool Resync(Observer *o, uint64_t now) {
   return true;
 }
 
+static NetResult SubscriptionMessage(const Observer *o, int fd,
+                                     const struct sockaddr_in *address,
+                                     MessageType type) {
+  Message message = {.type = type,
+                     .nonce = o->nonce,
+                     .epoch = o->epoch,
+                     .request = o->request};
+  return ProtocolSend(fd, address, &message);
+}
+
 static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
   struct pollfd ready = {.fd = fd, .events = POLLIN};
   while (!interrupted) {
@@ -143,13 +154,18 @@ static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
     if (o->gapAt && now >= o->gapAt && !Resync(o, now))
       break;
     if (!o->ready && now >= o->retryAt) {
-      Message request = {
-          .type = WATCH, .nonce = o->nonce, .request = o->request};
-      if (ProtocolSend(fd, address, &request) == NET_ERROR)
+      if (SubscriptionMessage(o, fd, address, WATCH) == NET_ERROR)
         break;
       o->retryAt = now + RETRY;
     }
+    if (o->epoch && now >= o->keepAt) {
+      if (SubscriptionMessage(o, fd, address, WATCH_KEEP) == NET_ERROR)
+        break;
+      o->keepAt = now + KEEP_INTERVAL;
+    }
     uint64_t next = o->ready ? o->gapAt : o->retryAt;
+    if (o->epoch && (!next || o->keepAt < next))
+      next = o->keepAt;
     int result = NetWait(&ready, 1, next && next < deadline ? next : deadline);
     if (result < 0 && errno != EINTR)
       break;
@@ -163,9 +179,17 @@ static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
     NetResult received = NetReceive(fd, &packet);
     if (received == NET_ERROR)
       break;
-    if (received == NET_OK && NetSameAddress(&packet.peer, address) &&
-        (!NetNow(&now) || !Receive(o, &packet, now)))
-      break;
+    if (received == NET_OK && NetSameAddress(&packet.peer, address)) {
+      Message reply;
+      if (!o->epoch && ProtocolDecode(&reply, packet.data, packet.size) &&
+          reply.type == REJECT && reply.nonce == o->nonce &&
+          reply.body.reason == WATCH_LIMIT) {
+        fprintf(stderr, "Лимит наблюдателей исчерпан\n");
+        return 2;
+      }
+      if (!NetNow(&now) || !Receive(o, &packet, now))
+        break;
+    }
   }
   if (interrupted)
     return 128 + (int)interrupted;
@@ -198,6 +222,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   int status = Run(&observer, fd, &address);
+  if (observer.epoch)
+    (void)SubscriptionMessage(&observer, fd, &address, WATCH_BYE);
   if (close(fd) < 0 && !status)
     status = 1;
   if (fcntl(STDOUT_FILENO, F_SETFL, flags) < 0 && !status)

@@ -49,6 +49,14 @@ int main(void) {
       "CR1 PONG 14 2 5");
   (void)RoundTrip((Message){.type = WATCH, .nonce = 37, .request = 5},
                   "CR1 WATCH 37 5");
+  (void)RoundTrip((Message){.type = WATCH_KEEP, .nonce = 37, .epoch = 14},
+                  "CR1 WATCH_KEEP 37 14");
+  (void)RoundTrip((Message){.type = WATCH_BYE, .nonce = 37, .epoch = 14},
+                  "CR1 WATCH_BYE 37 14");
+  result = RoundTrip(
+      (Message){.type = REJECT, .nonce = 37, .body.reason = WATCH_LIMIT},
+      "CR1 REJECT 37 3");
+  CHECK(result.body.reason == WATCH_LIMIT);
   result = RoundTrip((Message){.type = ARRIVE,
                                .epoch = 14,
                                .session = 2,
@@ -79,7 +87,10 @@ int main(void) {
                        "CR1 WELCOME 1 2 0 1 39 1000 0 200 20",
                        "CR1 WELCOME 1 2 3 1 39 1001 0 200 20",
                        "CR1 WELCOME 1 2 3 1 39 1000 0 200 0",
-                       "CR1 REJECT 1 3",
+                       "CR1 REJECT 1 4",
+                       "CR1 WATCH_KEEP 1 0",
+                       "CR1 WATCH_BYE 0 1",
+                       "CR1 WATCH_BYE 1 1 extra",
                        "CR1 PING 1 2 0",
                        "CR1 ARRIVE 1 2 0 1",
                        "CR1 ARRIVE 1 2 3 2",
