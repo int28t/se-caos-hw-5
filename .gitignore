@@ -53,3 +53,25 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Local CMake builds, test results and generated logs
+build*/
+/results/
+/tmp/
+*.log
+/crossroad.log
+/.crossroad-*/
+
+# Python test cache and local OS files
+__pycache__/
+*.pyc
+.DS_Store
+
+# LaTeX report source and intermediate files
+*.tex
+/docs/*.aux
+/docs/*.toc
+/docs/*.fls
+/docs/*.fdb_latexmk
+/docs/*.synctex.gz
+/docs/*.xdv
