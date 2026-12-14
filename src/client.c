@@ -62,9 +62,12 @@ static int Reply(Client *c, const Message *m, const char *stream,
         (m->type != REJECT && m->type != WELCOME))
       return 0;
     if (m->type == REJECT) {
-      fprintf(stderr, "%s: %s\n", stream,
-              m->body.reason == UNKNOWN_STREAM ? "неизвестное направление"
-                                               : "направление уже занято");
+      const char *reason = "направление уже занято";
+      if (m->body.reason == UNKNOWN_STREAM)
+        reason = "неизвестное направление";
+      else if (m->body.reason == STREAM_DISABLED)
+        reason = "направление отключено";
+      fprintf(stderr, "%s: %s\n", stream, reason);
       return 2;
     }
     c->config = m->body.generator;
@@ -133,6 +136,10 @@ static int Run(Client *c, int fd, const struct sockaddr_in *address,
     Message m;
     if (received == NET_OK && NetSameAddress(&packet.peer, address) &&
         ProtocolDecode(&m, packet.data, packet.size)) {
+      if (m.type == KICK && m.epoch == c->request.epoch &&
+          m.session == c->request.session) {
+        return WriteText(STDOUT_FILENO, "Клиент отключён сервером\n") ? 0 : 1;
+      }
       if (!NetNow(&now))
         break;
       int status = Reply(c, &m, stream, now);

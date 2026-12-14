@@ -26,6 +26,9 @@ foreach(role server client observer)
   target_link_libraries(crossroad_${role} PRIVATE crossroad)
 endforeach()
 
+add_executable(crossroad_ctl src/control.c)
+target_link_libraries(crossroad_ctl PRIVATE crossroad)
+
 include(CTest)
 if(BUILD_TESTING)
   add_executable(model_test tests/test_model.c)
@@ -41,7 +44,7 @@ if(BUILD_TESTING)
   endforeach()
 
   find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-  foreach(suite scenarios requests boundaries observer observers)
+  foreach(suite scenarios requests boundaries observer observers control)
     add_test(NAME ${suite} COMMAND ${Python3_EXECUTABLE} -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/run.py" "${CMAKE_CURRENT_BINARY_DIR}" ${suite})
     set_tests_properties(${suite} PROPERTIES TIMEOUT 20)

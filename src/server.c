@@ -13,12 +13,13 @@
 #define WATCH_HEARTBEAT (250 * NS)
 #define WATCH_LEASE (1500 * NS)
 #define SNAP_INTERVAL (50 * NS)
+#define CONTROL_HISTORY 16
 
 typedef struct Worker {
   struct sockaddr_in address;
-  uint64_t nonce;
+  uint64_t nonce, session, retired;
   Message reply;
-  bool emergency;
+  bool emergency, disabled;
 } Worker;
 
 typedef struct Subscriber {
@@ -27,11 +28,19 @@ typedef struct Subscriber {
   uint64_t nonce, request, markAt, snapshotAt, expires;
 } Subscriber;
 
+typedef struct AdminRecord {
+  struct sockaddr_in address;
+  ControlReply reply;
+} AdminRecord;
+
 typedef struct Server {
   Model model;
   Worker workers[MAX_STREAMS];
   Subscriber subscribers[MAX_OBSERVERS];
-  uint64_t epoch, start;
+  AdminRecord commands[CONTROL_HISTORY];
+  uint64_t retiredWatch[CONTROL_HISTORY];
+  uint64_t epoch, start, nextSession;
+  unsigned commandSlot, retiredSlot;
   int fd;
   bool started, failed;
 } Server;
@@ -128,6 +137,9 @@ static Subscriber *Watcher(Server *s, const struct sockaddr_in *address,
 
 static Subscriber *Subscribe(Server *s, const struct sockaddr_in *address,
                              uint64_t nonce, uint64_t now) {
+  for (unsigned i = 0; i < CONTROL_HISTORY; ++i)
+    if (s->retiredWatch[i] == nonce)
+      return NULL;
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
     Subscriber *sub = &s->subscribers[i];
     if (!sub->nonce) {
@@ -198,18 +210,23 @@ static void Welcome(const Server *s, int fd, unsigned i) {
   Message reply = {.type = WELCOME,
                    .nonce = w->nonce,
                    .epoch = s->epoch,
-                   .session = i + 1,
+                   .session = w->session,
                    .body.generator = {i, c->seed, f->rate, f->kind,
                                       c->emergencyRate, c->tickMs}};
   (void)ProtocolSend(fd, &w->address, &reply);
 }
 
+static unsigned StreamIndex(const Config *c, const char *name) {
+  unsigned i = 0;
+  while (i < c->streamCount && strcmp(c->streams[i].name, name))
+    ++i;
+  return i;
+}
+
 static void Register(Server *s, int fd, const struct sockaddr_in *address,
                      const Message *m, uint64_t now) {
   const Config *c = &s->model.cfg;
-  unsigned i = 0;
-  while (i < c->streamCount && strcmp(c->streams[i].name, m->body.stream))
-    ++i;
+  unsigned i = StreamIndex(c, m->body.stream);
   Message reply = {
       .type = REJECT, .nonce = m->nonce, .body.reason = UNKNOWN_STREAM};
   if (i == c->streamCount) {
@@ -217,14 +234,26 @@ static void Register(Server *s, int fd, const struct sockaddr_in *address,
     return;
   }
   Worker *w = &s->workers[i];
+  if (w->disabled || w->retired == m->nonce) {
+    reply.body.reason = STREAM_DISABLED;
+    (void)ProtocolSend(fd, address, &reply);
+    return;
+  }
   if (w->nonce &&
       (w->nonce != m->nonce || !NetSameAddress(&w->address, address))) {
     reply.body.reason = STREAM_BUSY;
     (void)ProtocolSend(fd, address, &reply);
     return;
   }
-  w->nonce = m->nonce;
-  w->address = *address;
+  if (!w->nonce) {
+    if (s->nextSession == UINT64_MAX) {
+      s->failed = true;
+      return;
+    }
+    w->nonce = m->nonce;
+    w->address = *address;
+    w->session = ++s->nextSession;
+  }
   if (s->started) {
     Welcome(s, fd, i);
     return;
@@ -240,10 +269,13 @@ static void Register(Server *s, int fd, const struct sockaddr_in *address,
 
 static void Request(Server *s, int fd, const struct sockaddr_in *address,
                     const Message *m, uint64_t now) {
-  if (!s->started || m->epoch != s->epoch ||
-      m->session > s->model.cfg.streamCount)
+  if (!s->started || m->epoch != s->epoch)
     return;
-  unsigned i = (unsigned)m->session - 1;
+  unsigned i = 0;
+  while (i < s->model.cfg.streamCount && s->workers[i].session != m->session)
+    ++i;
+  if (i == s->model.cfg.streamCount)
+    return;
   Worker *w = &s->workers[i];
   if (!w->nonce || !NetSameAddress(&w->address, address))
     return;
@@ -310,6 +342,115 @@ static bool Receive(Server *s, int fd) {
   return true;
 }
 
+static bool Append(ControlReply *reply, const char *format, ...) {
+  size_t used = strlen(reply->text);
+  va_list args;
+  va_start(args, format);
+  int n =
+      vsnprintf(reply->text + used, sizeof(reply->text) - used, format, args);
+  va_end(args);
+  return n >= 0 && (size_t)n < sizeof(reply->text) - used;
+}
+
+static bool List(const Server *s, ControlReply *reply) {
+  strcpy(reply->text, "workers");
+  for (unsigned i = 0; i < s->model.cfg.streamCount; ++i) {
+    const Worker *w = &s->workers[i];
+    if (!Append(reply, " %s=%s", s->model.cfg.streams[i].name,
+                w->disabled  ? "off"
+                : w->session ? "active"
+                             : "idle"))
+      return false;
+  }
+  if (!Append(reply, " | observers"))
+    return false;
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i)
+    if (s->subscribers[i].nonce &&
+        !Append(reply, " %" PRIu64, s->subscribers[i].nonce))
+      return false;
+  return true;
+}
+
+static bool Unwatch(Server *s, uint64_t nonce) {
+  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
+    Subscriber *sub = &s->subscribers[i];
+    if (sub->nonce != nonce)
+      continue;
+    Message message = {.type = UNSUB, .epoch = s->epoch, .nonce = nonce};
+    (void)ProtocolSend(s->fd, &sub->address, &message);
+    s->retiredWatch[s->retiredSlot++ % CONTROL_HISTORY] = nonce;
+    sub->nonce = 0;
+    return true;
+  }
+  return false;
+}
+
+static void ApplyControl(Server *s, const ControlCommand *command,
+                         ControlReply *reply) {
+  if (command->action == CTL_LIST) {
+    if (List(s, reply))
+      return;
+    strcpy(reply->text, "Список клиентов не поместился в ответ");
+  } else if (command->action == CTL_UNWATCH) {
+    if (Unwatch(s, command->nonce)) {
+      strcpy(reply->text, "Наблюдатель отключён");
+      return;
+    }
+    strcpy(reply->text, "Наблюдатель не найден");
+  } else {
+    unsigned i = StreamIndex(&s->model.cfg, command->stream);
+    if (i < s->model.cfg.streamCount) {
+      Worker *w = &s->workers[i];
+      if (command->action == CTL_OFF) {
+        if (w->session) {
+          Message message = {
+              .type = KICK, .epoch = s->epoch, .session = w->session};
+          (void)ProtocolSend(s->fd, &w->address, &message);
+          *w = (Worker){.retired = w->nonce};
+        }
+        w->disabled = true;
+        strcpy(reply->text, "Направление отключено");
+      } else {
+        w->disabled = false;
+        strcpy(reply->text, "Подключение направления разрешено");
+      }
+      return;
+    }
+    strcpy(reply->text, "Неизвестное направление");
+  }
+  reply->failed = true;
+}
+
+static bool ReceiveControl(Server *s, int fd) {
+  for (unsigned i = 0; i < 8 && !interrupted; ++i) {
+    Datagram packet;
+    NetResult result = NetReceive(fd, &packet);
+    if (result == NET_AGAIN)
+      break;
+    if (result == NET_ERROR)
+      return PeerError(errno);
+    ControlCommand command;
+    if (result != NET_OK ||
+        ntohl(packet.peer.sin_addr.s_addr) != UINT32_C(0x7f000001) ||
+        !ControlDecode(&command, &packet))
+      continue;
+    unsigned found = 0;
+    while (found < CONTROL_HISTORY &&
+           (s->commands[found].reply.request != command.request ||
+            !NetSameAddress(&s->commands[found].address, &packet.peer)))
+      ++found;
+    if (found == CONTROL_HISTORY) {
+      found = s->commandSlot++ % CONTROL_HISTORY;
+      AdminRecord *record = &s->commands[found];
+      *record = (AdminRecord){.address = packet.peer,
+                              .reply.request = command.request};
+      ApplyControl(s, &command, &record->reply);
+    }
+    (void)ControlRespond(fd, &packet.peer, &s->commands[found].reply);
+  }
+  return true;
+}
+
 static uint64_t ModelWakeAt(const Server *s) {
   const Model *m = &s->model;
   uint64_t next = m->now + m->tick - m->now % m->tick;
@@ -349,8 +490,9 @@ static bool SocketReady(int fd, short events) {
   return true;
 }
 
-static bool Run(Server *s, int fd) {
-  struct pollfd ready = {.fd = fd, .events = POLLIN};
+static bool Run(Server *s, int control) {
+  struct pollfd ready[] = {{.fd = s->fd, .events = POLLIN},
+                           {.fd = control, .events = POLLIN}};
   while (!s->failed && !s->model.stop && !interrupted) {
     uint64_t now;
     if (!NetNow(&now))
@@ -366,20 +508,28 @@ static bool Run(Server *s, int fd) {
       break;
     uint64_t deadline =
         s->started ? ModelWakeAt(s) : s->epoch + STARTUP_TIMEOUT;
-    int result = NetWait(&ready, 1, Mark(s, now, deadline));
+    int result = NetWait(ready, 2, Mark(s, now, deadline));
     if (result < 0 && errno != EINTR)
       return false;
-    if (result > 0 && (!SocketReady(fd, ready.revents) ||
-                       ((ready.revents & POLLIN) && !Receive(s, fd))))
-      return false;
+    if (result > 0) {
+      if (!SocketReady(control, ready[1].revents) ||
+          ((ready[1].revents & POLLIN) && !ReceiveControl(s, control)))
+        return false;
+      if (!SocketReady(s->fd, ready[0].revents) ||
+          ((ready[0].revents & POLLIN) && !Receive(s, s->fd)))
+        return false;
+    }
   }
   return true;
 }
 
 int main(int argc, char **argv) {
-  struct sockaddr_in address;
-  if (argc != 4 || !NetAddress(&address, argv[1], argv[2])) {
-    fprintf(stderr, "Использование: crossroad_server BIND_IP PORT CONFIG\n");
+  struct sockaddr_in address, local;
+  if ((argc != 4 && argc != 5) || !NetAddress(&address, argv[1], argv[2]) ||
+      (argc == 5 && !NetAddress(&local, "127.0.0.1", argv[4]))) {
+    fprintf(
+        stderr,
+        "Использование: crossroad_server BIND_IP PORT CONFIG [CONTROL_PORT]\n");
     return 2;
   }
   Config config;
@@ -398,14 +548,22 @@ int main(int argc, char **argv) {
     return 1;
   }
   server.fd = fd;
+  int control = argc == 5 ? NetOpen(&local) : -1;
+  if (argc == 5 && control < 0) {
+    perror("Открытие локального порта управления");
+    (void)close(fd);
+    return 1;
+  }
   int flags = fcntl(STDOUT_FILENO, F_GETFL);
   if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
     perror("stdout");
+    if (control >= 0)
+      (void)close(control);
     (void)close(fd);
     return 1;
   }
   ModelInit(&server.model, &config, Event, &server);
-  bool ok = Run(&server, fd);
+  bool ok = Run(&server, control);
   if (!ok)
     perror("Работа UDP-сервера");
   if (!server.model.stop)
@@ -414,6 +572,8 @@ int main(int argc, char **argv) {
   if (server.failed)
     fprintf(stderr, "Ошибка записи журнала в stdout\n");
   if (close(fd) < 0)
+    ok = false;
+  if (control >= 0 && close(control) < 0)
     ok = false;
   if (fcntl(STDOUT_FILENO, F_SETFL, flags) < 0)
     ok = false;

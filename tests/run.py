@@ -25,22 +25,25 @@ def stop(proc):
 
 
 class Session:
-    def __init__(self, stack, build, directory, config, server_output=None):
+    def __init__(self, stack, build, directory, config, server_output=None, admin=False):
         self.stack, self.build, self.directory = stack, build, directory
         self.config = config
         path = directory / 'input.conf'
         path.write_text(config)
-        with bound_socket() as sock:
+        with bound_socket() as sock, bound_socket() as control:
             self.address = sock.getsockname()
-        self.server = self.start('server', 'server', self.address, path, server_output)
+            self.control = control.getsockname() if admin else None
+        extra = (str(self.control[1]),) if admin else ()
+        self.server = self.start('server', 'server', self.address, path, server_output, extra)
 
-    def start(self, role, name, address, argument=None, output_fd=None):
+    def start(self, role, name, address, argument=None, output_fd=None, extra=()):
         output = self.directory / f'{name}.out'
         errors = self.directory / f'{name}.err'
         with output.open('wb') as stdout, errors.open('wb') as stderr:
             command = [str(self.build / f'crossroad_{role}'), address[0], str(address[1])]
             if argument is not None:
                 command.append(str(argument))
+            command.extend(extra)
             proc = subprocess.Popen(command,
                                     stdout=stdout if output_fd is None else output_fd,
                                     stderr=stderr)
@@ -161,17 +164,17 @@ phase cars A
         assert finish(client, 143).count('Прибытие: поток=A ') == 1
 
 
-def register(peer, address):
+def register(peer, address, nonce=1):
     deadline = time.monotonic() + 4
     peer.settimeout(0.1)
     while time.monotonic() < deadline:
-        peer.sendto(b'CR1 HELLO 1 A', address)
+        peer.sendto(f'CR1 HELLO {nonce} A'.encode(), address)
         try:
             data, source = peer.recvfrom(1024)
         except socket.timeout:
             continue
-        assert source == address and data.startswith(b'CR1 WELCOME 1 '), data
-        return
+        assert source == address and data.startswith(f'CR1 WELCOME {nonce} '.encode()), data
+        return tuple(map(int, data.split()[3:5]))
     raise AssertionError('Нет WELCOME')
 
 
@@ -458,8 +461,87 @@ phase cars A
         check(stack, build, path, config)
 
 
+def ctl(session, *command, status=0):
+    result = subprocess.run([str(session.build / 'crossroad_ctl'), str(session.control[1]),
+                             *command], capture_output=True, text=True, timeout=3)
+    assert result.returncode == status, (command, result.stdout, result.stderr)
+    return result.stdout, result.stderr
+
+
+def control(stack, build, directory):
+    config = '''ticks 0
+target 0
+tick_ms 20
+strategy fixed
+min_green 2
+max_green 130
+stream A car north straight 3 100 1000
+stream B car east right 2 1 0
+phase cars A
+phase idle B
+'''
+    session = Session(stack, build, directory, config, admin=True)
+    other = session.client('other', 'B')
+    with bound_socket() as worker, bound_socket() as console:
+        epoch, old = register(worker, session.address)
+        worker.settimeout(0.5)
+        console.settimeout(0.5)
+
+        def exchange(peer, address, request):
+            peer.sendto(request, address)
+            answer, source = peer.recvfrom(1024)
+            assert source == address
+            return answer
+
+        for i in (1, 2):
+            reply = exchange(worker, session.address, f'CR1 ARRIVE {epoch} {old} {i} 0'.encode())
+            assert reply == f'CR1 RESULT {epoch} {old} {i} 1'.encode(), reply
+        assert 'A=active B=active' in ctl(session, 'list')[0]
+
+        off = b'CR1 CTL 100 off A'
+        applied = exchange(console, session.control, off)
+        assert applied.startswith(b'CR1 CTL_RESULT 100 0 '), applied
+        assert worker.recvfrom(1024)[0] == f'CR1 KICK {epoch} {old}'.encode()
+        assert exchange(worker, session.address, b'CR1 HELLO 2 A') == b'CR1 REJECT 2 4'
+        assert 'A=off' in ctl(session, 'list')[0]
+        ctl(session, 'off', 'B')
+        assert 'Клиент отключён сервером' in finish(other, 0)
+        assert 'Неизвестное направление' in ctl(session, 'off', 'bad', status=1)[1]
+
+        before = session.start('observer', 'before', session.address)
+        snapshot = wait_output(before, lambda text: 'SNAP_END ' in text)
+        assert 'FLOW 0 1 2 1 ' in snapshot, snapshot
+        listing = ctl(session, 'list')[0]
+        identifier, = listing.split('| observers')[1].split()
+        ctl(session, 'unwatch', identifier)
+        assert 'Наблюдатель отключён сервером' in finish(before, 0)
+        after = session.start('observer', 'after', session.address)
+        wait_output(after, lambda text: 'SNAP_END ' in text)
+        listing = ctl(session, 'list')[0]
+        identifier_after, = listing.split('| observers')[1].split()
+        assert identifier_after != identifier
+
+        ctl(session, 'on', 'A')
+        assert exchange(console, session.control, off) == applied
+        assert 'A=idle' in ctl(session, 'list')[0]
+        assert exchange(worker, session.address, b'CR1 HELLO 1 A') == b'CR1 REJECT 1 4'
+        same_epoch, new = register(worker, session.address, nonce=2)
+        assert same_epoch == epoch and new != old
+        worker.sendto(f'CR1 ARRIVE {epoch} {old} 3 0'.encode(), session.address)
+        reply = exchange(worker, session.address, f'CR1 ARRIVE {epoch} {new} 1 0'.encode())
+        assert reply == f'CR1 RESULT {epoch} {new} 1 1'.encode(), reply
+
+        wait_output(session.server, lambda text: 'Разрешение: поток=A id=2 ' in text)
+        session.server[0].terminate()
+        log = finish(session.server, 143)
+        assert 'Выход: поток=A id=1 ' in log
+        assert verify(log, config)['arrived'] == 3
+        after[0].terminate()
+        finish(after, 143)
+
+
 if __name__ == '__main__':
     suite = {'scenarios': scenarios, 'requests': requests, 'boundaries': boundaries,
-             'observer': observer, 'observers': observers}[sys.argv[2]]
+             'observer': observer, 'observers': observers, 'control': control}[sys.argv[2]]
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         suite(stack, Path(sys.argv[1]), Path(directory))

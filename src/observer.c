@@ -181,11 +181,17 @@ static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
       break;
     if (received == NET_OK && NetSameAddress(&packet.peer, address)) {
       Message reply;
-      if (!o->epoch && ProtocolDecode(&reply, packet.data, packet.size) &&
-          reply.type == REJECT && reply.nonce == o->nonce &&
-          reply.body.reason == WATCH_LIMIT) {
-        fprintf(stderr, "Лимит наблюдателей исчерпан\n");
-        return 2;
+      if (ProtocolDecode(&reply, packet.data, packet.size) &&
+          reply.nonce == o->nonce) {
+        if (reply.type == UNSUB && o->epoch == reply.epoch)
+          return WriteText(STDOUT_FILENO, "Наблюдатель отключён сервером\n")
+                     ? 0
+                     : 1;
+        if (!o->epoch && reply.type == REJECT &&
+            reply.body.reason == WATCH_LIMIT) {
+          fprintf(stderr, "Лимит наблюдателей исчерпан\n");
+          return 2;
+        }
       }
       if (!NetNow(&now) || !Receive(o, &packet, now))
         break;

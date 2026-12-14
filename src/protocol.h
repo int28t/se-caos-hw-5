@@ -14,12 +14,15 @@ typedef enum MessageType {
   PONG,
   WATCH,
   WATCH_KEEP,
-  WATCH_BYE
+  WATCH_BYE,
+  KICK,
+  UNSUB
 } MessageType;
 typedef enum RejectReason {
   UNKNOWN_STREAM = 1,
   STREAM_BUSY,
-  WATCH_LIMIT
+  WATCH_LIMIT,
+  STREAM_DISABLED
 } RejectReason;
 typedef struct GeneratorConfig {
   unsigned index, seed, rate, kind, emergencyRate, tickMs;
@@ -35,6 +38,25 @@ typedef struct Message {
     GeneratorConfig generator;
   } body;
 } Message;
+
+#define CONTROL_TEXT_SIZE 920
+
+typedef enum ControlAction {
+  CTL_LIST,
+  CTL_OFF,
+  CTL_ON,
+  CTL_UNWATCH
+} ControlAction;
+typedef struct ControlCommand {
+  uint64_t request, nonce;
+  ControlAction action;
+  char stream[NAME_SIZE];
+} ControlCommand;
+typedef struct ControlReply {
+  uint64_t request;
+  bool failed;
+  char text[CONTROL_TEXT_SIZE];
+} ControlReply;
 
 #define VIEW_PARTS (2 + 2 * MAX_STREAMS + MAX_PHASES)
 #define VIEW_TEXT_SIZE 800
@@ -57,5 +79,11 @@ NetResult ProtocolSend(int fd, const struct sockaddr_in *peer,
 NetResult ViewSend(int fd, const struct sockaddr_in *peer, const ViewFrame *v);
 bool ViewDecode(ViewFrame *v, const char *data, size_t size);
 bool EventLine(char *line, size_t capacity, const ViewFrame *v);
+NetResult ControlSend(int fd, const struct sockaddr_in *peer,
+                      const ControlCommand *command);
+NetResult ControlRespond(int fd, const struct sockaddr_in *peer,
+                         const ControlReply *reply);
+bool ControlDecode(ControlCommand *command, const Datagram *packet);
+bool ControlDecodeReply(ControlReply *reply, const Datagram *packet);
 
 #endif

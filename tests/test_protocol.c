@@ -87,7 +87,7 @@ int main(void) {
                        "CR1 WELCOME 1 2 0 1 39 1000 0 200 20",
                        "CR1 WELCOME 1 2 3 1 39 1001 0 200 20",
                        "CR1 WELCOME 1 2 3 1 39 1000 0 200 0",
-                       "CR1 REJECT 1 4",
+                       "CR1 REJECT 1 5",
                        "CR1 WATCH_KEEP 1 0",
                        "CR1 WATCH_BYE 0 1",
                        "CR1 WATCH_BYE 1 1 extra",
@@ -126,5 +126,22 @@ int main(void) {
       "CR1 EVENT 1 2 1 0 0 a\nb"};
   for (size_t i = 0; i < sizeof(badView) / sizeof(*badView); ++i)
     CHECK(!ViewDecode(&view, badView[i], strlen(badView[i])));
+
+  (void)RoundTrip((Message){.type = KICK, .epoch = 37, .session = 5},
+                  "CR1 KICK 37 5");
+  (void)RoundTrip((Message){.type = UNSUB, .epoch = 37, .nonce = 5},
+                  "CR1 UNSUB 5 37");
+  ControlCommand command;
+  Datagram packet = {.data = "CR1 CTL 10 off North"};
+  packet.size = strlen(packet.data);
+  CHECK(ControlDecode(&command, &packet) && command.request == 10 &&
+        command.action == CTL_OFF && strcmp(command.stream, "North") == 0);
+  packet.data[packet.size++] = ' ';
+  CHECK(!ControlDecode(&command, &packet));
+  strcpy(packet.data, "CR1 CTL_RESULT 10 1 Ошибка");
+  packet.size = strlen(packet.data);
+  ControlReply answer;
+  CHECK(ControlDecodeReply(&answer, &packet) && answer.request == 10 &&
+        answer.failed && strcmp(answer.text, "Ошибка") == 0);
   return 0;
 }
