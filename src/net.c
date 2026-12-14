@@ -1,0 +1,109 @@
+#include "net.h"
+#include "crossroad.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+bool NetAddress(struct sockaddr_in *address, const char *ip, const char *port) {
+  uint64_t number;
+  struct sockaddr_in a = {.sin_family = AF_INET};
+  if (!Number(port, UINT16_MAX, &number) || !number ||
+      inet_pton(AF_INET, ip, &a.sin_addr) != 1) {
+    errno = EINVAL;
+    return false;
+  }
+  a.sin_port = htons((uint16_t)number);
+  *address = a;
+  return true;
+}
+
+bool NetSameAddress(const struct sockaddr_in *a, const struct sockaddr_in *b) {
+  return a->sin_family == AF_INET && b->sin_family == AF_INET &&
+         a->sin_port == b->sin_port && a->sin_addr.s_addr == b->sin_addr.s_addr;
+}
+
+int NetOpen(const struct sockaddr_in *local) {
+  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0)
+    return -1;
+  int flags = fcntl(fd, F_GETFL);
+  if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
+      fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 &&
+      (!local || bind(fd, (const struct sockaddr *)local, sizeof(*local)) == 0))
+    return fd;
+  int error = errno;
+  (void)close(fd);
+  errno = error;
+  return -1;
+}
+
+static NetResult IoError(void) {
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? NET_AGAIN
+                                                                   : NET_ERROR;
+}
+
+NetResult NetSend(int fd, const struct sockaddr_in *peer, const char *data,
+                  size_t size) {
+  if (!size || size > NET_DATAGRAM_SIZE) {
+    errno = EMSGSIZE;
+    return NET_ERROR;
+  }
+  ssize_t n =
+      sendto(fd, data, size, 0, (const struct sockaddr *)peer, sizeof(*peer));
+  if (n < 0)
+    return IoError();
+  if ((size_t)n == size)
+    return NET_OK;
+  errno = EIO;
+  return NET_ERROR;
+}
+
+NetResult NetReceive(int fd, Datagram *packet) {
+  struct iovec buffer = {.iov_base = packet->data,
+                         .iov_len = sizeof(packet->data)};
+  struct msghdr message = {.msg_name = &packet->peer,
+                           .msg_namelen = sizeof(packet->peer),
+                           .msg_iov = &buffer,
+                           .msg_iovlen = 1};
+  packet->size = 0;
+  ssize_t n = recvmsg(fd, &message, 0);
+  if (n < 0)
+    return IoError();
+  if (!n || (message.msg_flags & MSG_TRUNC) ||
+      (size_t)n > sizeof(packet->data) ||
+      message.msg_namelen < sizeof(packet->peer) ||
+      packet->peer.sin_family != AF_INET)
+    return NET_DROPPED;
+  packet->size = (size_t)n;
+  return NET_OK;
+}
+
+bool NetNow(uint64_t *now) {
+  struct timespec time;
+  if (clock_gettime(CLOCK_MONOTONIC, &time) < 0)
+    return false;
+  uint64_t seconds = (uint64_t)time.tv_sec, nanos = (uint64_t)time.tv_nsec;
+  if (seconds > (UINT64_MAX - nanos) / UINT64_C(1000000000)) {
+    errno = EOVERFLOW;
+    return false;
+  }
+  *now = seconds * UINT64_C(1000000000) + nanos;
+  return true;
+}
+
+int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
+  for (;;) {
+    uint64_t now;
+    if (!NetNow(&now))
+      return -1;
+    uint64_t left = deadline > now ? deadline - now : 0;
+    uint64_t ms = left / NS + (left % NS != 0);
+    int result = poll(fds, count, ms > INT_MAX ? INT_MAX : (int)ms);
+    if (result != 0 || !left)
+      return result;
+  }
+}

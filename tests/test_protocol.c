@@ -1,0 +1,77 @@
+#include "net.h"
+#include "protocol.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+
+static Message RoundTrip(Message input, const char *expected) {
+  char text[NET_DATAGRAM_SIZE];
+  size_t size;
+  CHECK(ProtocolEncode(&input, text, sizeof(text), &size));
+  CHECK(size == strlen(expected) && strcmp(text, expected) == 0);
+  CHECK(!ProtocolEncode(&input, text, size, &size));
+  memset(text, 'x', sizeof(text));
+  memcpy(text, expected, size);
+  Message output;
+  CHECK(ProtocolDecode(&output, text, size));
+  CHECK(output.type == input.type && output.nonce == input.nonce &&
+        output.epoch == input.epoch && output.session == input.session &&
+        output.request == input.request);
+  return output;
+}
+
+int main(void) {
+  Message hello = {.type = HELLO, .nonce = 37, .body.stream = "North_1-Right"};
+  Message result = RoundTrip(hello, "CR1 HELLO 37 North_1-Right");
+  CHECK(strcmp(result.body.stream, hello.body.stream) == 0);
+  (void)RoundTrip(
+      (Message){.type = WELCOME, .nonce = 37, .epoch = 14, .session = 2},
+      "CR1 WELCOME 37 14 2");
+  result = RoundTrip((Message){.type = ARRIVE,
+                               .epoch = 14,
+                               .session = 2,
+                               .request = UINT64_MAX,
+                               .body.emergency = true},
+                     "CR1 ARRIVE 14 2 18446744073709551615 1");
+  CHECK(result.body.emergency);
+  result = RoundTrip((Message){.type = RESULT,
+                               .epoch = 14,
+                               .session = 2,
+                               .request = 9,
+                               .body.accepted = false},
+                     "CR1 RESULT 14 2 9 0");
+  CHECK(!result.body.accepted);
+
+  const char *bad[] = {"",
+                       "CR2 HELLO 1 A",
+                       "CR1 OTHER 1 A",
+                       "CR1 HELLO 1",
+                       "CR1 HELLO 1 A extra",
+                       "CR1 HELLO 0 A",
+                       "CR1 HELLO 1 a/b",
+                       "CR1  HELLO 1 A",
+                       " CR1 HELLO 1 A",
+                       "CR1 HELLO 1 A ",
+                       "CR1 HELLO 1 A\n",
+                       "CR1 WELCOME 1 0 2",
+                       "CR1 WELCOME 1 2 0",
+                       "CR1 ARRIVE 1 2 0 1",
+                       "CR1 ARRIVE 1 2 3 2",
+                       "CR1 ARRIVE 1 2 3 01",
+                       "CR1 RESULT 1 +2 3 0",
+                       "CR1 ARRIVE 1 2 18446744073709551616 0",
+                       "CR1 RESULT 1 2 3 1 extra"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+    CHECK(!ProtocolDecode(&result, bad[i], strlen(bad[i])));
+  const char nul[] = "CR1 HELLO 1 A\0CR1 HELLO 2 B";
+  CHECK(!ProtocolDecode(&result, nul, sizeof(nul) - 1));
+  char data[NET_DATAGRAM_SIZE + 1];
+  memset(data, 'A', sizeof(data));
+  CHECK(!ProtocolDecode(&result, data, sizeof(data)));
+  memset(hello.body.stream, 'A', sizeof(hello.body.stream));
+  size_t size;
+  CHECK(!ProtocolEncode(&hello, data, sizeof(data), &size));
+  return 0;
+}
