@@ -31,8 +31,10 @@ NetResult NetReadPeer(int fd, const struct sockaddr_in *peer, Datagram *packet,
 bool NetNow(uint64_t *now);
 extern volatile sig_atomic_t interrupted;
 bool NetSignals(void);
+int NetConsole(int *flags, uint64_t *now, uint64_t *nonce);
+int NetConsoleClose(int fd, int flags, int status);
 // Срок в наносекундах монотонных часов. EINTR возвращается вызывающему циклу.
-int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline);
-int NetDrainWait(struct pollfd *fds, nfds_t count, uint64_t deadline);
+int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline,
+            bool interruptible);
 
 #endif

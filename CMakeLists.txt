@@ -31,15 +31,11 @@ target_link_libraries(crossroad_ctl PRIVATE crossroad)
 
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(model_test tests/test_model.c)
-  target_link_libraries(model_test PRIVATE crossroad)
-  add_test(NAME model COMMAND model_test "${CMAKE_CURRENT_SOURCE_DIR}/data")
-  set_tests_properties(model PROPERTIES TIMEOUT 10)
-
-  foreach(suite protocol transport)
+  set(data_model "${CMAKE_CURRENT_SOURCE_DIR}/data/hand.conf")
+  foreach(suite model protocol transport)
     add_executable(${suite}_test tests/test_${suite}.c)
     target_link_libraries(${suite}_test PRIVATE crossroad)
-    add_test(NAME ${suite} COMMAND ${suite}_test)
+    add_test(NAME ${suite} COMMAND ${suite}_test ${data_${suite}})
     set_tests_properties(${suite} PROPERTIES TIMEOUT 10)
   endforeach()
 

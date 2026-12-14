@@ -41,8 +41,9 @@ static bool PrintSnapshot(const Assembly *s) {
   return n > 0 && (size_t)n < sizeof(line) && WriteText(STDOUT_FILENO, line);
 }
 
-static bool SnapshotPart(Observer *o, const ViewFrame *v) {
-  if (o->ready || v->request != o->request || v->sequence < o->sequence)
+static bool SnapshotPart(Observer *o, const Message *m) {
+  const ViewFrame *v = &m->body.view;
+  if (o->ready || m->request != o->request || v->sequence < o->sequence)
     return true;
   Assembly *s = &o->snap;
   if (!s->count) {
@@ -88,27 +89,30 @@ static bool Flush(Observer *o, uint64_t now) {
   return true;
 }
 
-static bool ApplyFrame(Observer *o, const ViewFrame *v, uint64_t now) {
-  if (v->nonce != o->nonce || (o->epoch && o->epoch != v->epoch))
+static bool ApplyFrame(Observer *o, const Message *m, uint64_t now) {
+  const ViewFrame *v = &m->body.view;
+  if (m->nonce != o->nonce || (o->epoch && o->epoch != m->epoch))
     return true;
-  o->epoch = v->epoch;
+  o->epoch = m->epoch;
   o->last = now;
   if (v->sequence > o->highest)
     o->highest = v->sequence;
-  if (v->type == MODEL_EVENT && v->sequence > o->sequence) {
+  if (m->type == MODEL_EVENT && v->sequence > o->sequence) {
     // При переполнении кольца сохраняем новое событие и восстанавливаем
     // пропущенный участок по снимку.
     ViewFrame *slot = &o->events[v->sequence % EVENT_WINDOW];
     if (slot->sequence < v->sequence)
       *slot = *v;
   }
-  return (v->type != SNAP_PART || SnapshotPart(o, v)) && Flush(o, now);
+  return (m->type != SNAP_PART || SnapshotPart(o, m)) && Flush(o, now);
 }
 
-static bool ReceiveLate(void *context, const Datagram *packet, uint64_t now) {
-  ViewFrame view;
-  return !ViewDecode(&view, packet->data, packet->size) ||
-         ApplyFrame(context, &view, now);
+static bool IsView(const Message *m) {
+  return m->type == MODEL_EVENT || m->type == SNAP_PART || m->type == WATERMARK;
+}
+
+static bool ReceiveLate(void *context, const Message *m, uint64_t now) {
+  return !IsView(m) || ApplyFrame(context, m, now);
 }
 
 static bool Resync(Observer *o, uint64_t now) {
@@ -176,17 +180,15 @@ static int Run(Observer *o, int fd, const struct sockaddr_in *address) {
       break;
     if (received != NET_OK)
       continue;
-    ViewFrame view;
-    if (ViewDecode(&view, packet.data, packet.size)) {
-      if (!NetNow(&now) || !ApplyFrame(o, &view, now))
-        break;
-      continue;
-    }
-
     Message reply;
     if (!ProtocolDecode(&reply, packet.data, packet.size) ||
         reply.nonce != o->nonce)
       continue;
+    if (IsView(&reply)) {
+      if (!NetNow(&now) || !ApplyFrame(o, &reply, now))
+        break;
+      continue;
+    }
     if (reply.type == STOP_NOTICE && !reply.session &&
         (!o->epoch || o->epoch == reply.epoch)) {
       o->epoch = reply.epoch;
@@ -223,29 +225,15 @@ int main(int argc, char **argv) {
     return 2;
   }
   Observer observer = {.request = 1};
-  if (!NetSignals() || !NetNow(&observer.last)) {
+  int flags;
+  int fd = NetConsole(&flags, &observer.last, &observer.nonce);
+  if (fd < 0) {
     perror("Инициализация наблюдателя");
     return 1;
   }
   observer.snapshotSince = observer.last;
-  observer.nonce = (observer.last ^ ((uint64_t)getpid() << 32)) | 1;
-  int fd = NetOpen(NULL);
-  if (fd < 0) {
-    perror("Открытие UDP-сокета");
-    return 1;
-  }
-  int flags = OutputNonblocking();
-  if (flags < 0) {
-    perror("stdout");
-    (void)close(fd);
-    return 1;
-  }
   int status = Run(&observer, fd, &address);
   if (observer.epoch && !observer.stopping)
     (void)SubscriptionMessage(&observer, fd, &address, WATCH_BYE);
-  if (close(fd) < 0 && !status)
-    status = 1;
-  if (!OutputRestore(flags) && !status)
-    status = 1;
-  return status;
+  return NetConsoleClose(fd, flags, status);
 }

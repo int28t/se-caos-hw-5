@@ -1,5 +1,4 @@
 #include "shutdown.h"
-#include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -14,29 +13,24 @@ bool ConfirmStop(int fd, const struct sockaddr_in *server,
   if (!NetNow(&now))
     return false;
   uint64_t until = now + 4 * STOP_RETRY;
-  struct pollfd ready = {.fd = fd, .events = POLLIN};
   while (!interrupted) {
     if (!NetNow(&now))
       return false;
     if (now >= until)
       break;
-    int result = NetWait(&ready, 1, until);
-    if (result < 0 && errno == EINTR)
-      continue;
-    if (result <= 0 || !(ready.revents & POLLIN))
-      break;
     Datagram packet;
-    NetResult received = NetReceive(fd, &packet);
-    if (received == NET_ERROR)
+    NetResult result = NetReadPeer(fd, server, &packet, until);
+    if (result == NET_ERROR)
       break;
-    if (received != NET_OK || !NetSameAddress(&packet.peer, server))
+    if (result != NET_OK)
       continue;
     Message repeated;
-    if (ProtocolDecode(&repeated, packet.data, packet.size) &&
-        repeated.type == STOP_NOTICE && repeated.epoch == ack.epoch &&
+    if (!ProtocolDecode(&repeated, packet.data, packet.size))
+      continue;
+    if (repeated.type == STOP_NOTICE && repeated.epoch == ack.epoch &&
         repeated.session == ack.session && repeated.nonce == ack.nonce) {
       (void)ProtocolSend(fd, server, &ack);
-    } else if (receive && !receive(context, &packet, now)) {
+    } else if (receive && !receive(context, &repeated, now)) {
       return false;
     }
   }

@@ -14,23 +14,30 @@
 #define WATCH_LEASE (1500 * NS)
 #define SNAP_INTERVAL (50 * NS)
 #define CONTROL_HISTORY 16
+#define SNAP_TEXT_SIZE 224
+
+typedef struct Peer {
+  struct sockaddr_in address;
+  uint64_t nonce, session;
+} Peer;
 
 typedef struct Worker {
-  struct sockaddr_in address;
-  uint64_t nonce, session, retired;
+  Peer peer;
+  uint64_t retired;
   Message reply;
   bool emergency, disabled;
 } Worker;
 
 typedef struct Subscriber {
-  struct sockaddr_in address;
-  Snapshot snapshot;
-  uint64_t nonce, request, markAt, snapshotAt, expires;
+  Peer peer;
+  char parts[VIEW_PARTS][SNAP_TEXT_SIZE];
+  uint64_t request, markAt, snapshotAt, expires, sequence, time;
+  unsigned count;
 } Subscriber;
 
 typedef struct AdminRecord {
   struct sockaddr_in address;
-  ControlReply reply;
+  Message reply;
 } AdminRecord;
 
 typedef struct Server {
@@ -50,86 +57,95 @@ static void Event(void *context, int stream, uint64_t sequence, uint64_t now,
   Server *s = context;
   if (s->failed)
     return;
-  ViewFrame v = {.type = MODEL_EVENT,
-                 .epoch = s->epoch,
-                 .sequence = sequence,
-                 .now = now,
-                 .stream = stream};
+  Message v = {
+      .type = MODEL_EVENT,
+      .epoch = s->epoch,
+      .body.view = {.sequence = sequence, .now = now, .stream = stream}};
   char line[NET_DATAGRAM_SIZE];
-  if (strlen(text) >= sizeof(v.text)) {
+  if (strlen(text) >= sizeof(v.body.view.text)) {
     s->failed = true;
     return;
   }
-  strcpy(v.text, text);
-  if (!EventLine(line, sizeof(line), &v) || !WriteText(STDOUT_FILENO, line)) {
+  strcpy(v.body.view.text, text);
+  if (!EventLine(line, sizeof(line), &v.body.view) ||
+      !WriteText(STDOUT_FILENO, line)) {
     s->failed = true;
     return;
   }
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
     const Subscriber *sub = &s->subscribers[i];
-    if (sub->nonce) {
-      v.nonce = sub->nonce;
-      (void)ViewSend(s->fd, &sub->address, &v);
+    if (sub->peer.nonce) {
+      v.nonce = sub->peer.nonce;
+      (void)ProtocolSend(s->fd, &sub->peer.address, &v);
     }
   }
 }
 
-static void Part(int fd, const Subscriber *sub, ViewFrame *v,
-                 const char *format, ...) {
+static void Part(Subscriber *sub, const char *format, ...) {
+  char *text = sub->parts[sub->count++];
   va_list args;
   va_start(args, format);
-  int n = vsnprintf(v->text, sizeof(v->text), format, args);
+  int n = vsnprintf(text, SNAP_TEXT_SIZE, format, args);
   va_end(args);
-  if (n > 0 && (size_t)n < sizeof(v->text))
-    (void)ViewSend(fd, &sub->address, v);
-  ++v->part;
+  if (n <= 0 || n >= SNAP_TEXT_SIZE)
+    *text = 0;
+}
+
+static void Capture(Subscriber *sub, const Model *m) {
+  const Config *c = &m->cfg;
+  sub->count = 0;
+  sub->sequence = m->sequence;
+  sub->time = m->now;
+  Part(sub, "META TIMING %u %u %u %u", c->tickMs, c->minGreen, c->maxGreen,
+       c->clearance);
+  for (unsigned i = 0; i < c->streamCount; ++i) {
+    const Stream *f = &c->streams[i];
+    Part(sub, "META STREAM %u %s %u %u %u %u %u %" PRIu32, i, f->name,
+         (unsigned)f->kind, (unsigned)f->direction, (unsigned)f->maneuver,
+         f->capacity, f->crossingTicks, c->conflicts[i]);
+  }
+  for (unsigned i = 0; i < c->phaseCount; ++i)
+    Part(sub, "META PHASE %u %s %" PRIu32, i, c->phases[i].name,
+         c->phases[i].mask);
+  Part(sub, "STATE %u %u %u %u %" PRIu64 " %u", m->phase, (unsigned)m->state,
+       m->signals, m->active, m->passed, (unsigned)m->stop);
+  for (unsigned i = 0; i < c->streamCount; ++i) {
+    const Flow *f = &m->flows[i];
+    Part(sub,
+         "FLOW %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+         " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u",
+         i, f->count, f->count ? f->queue[f->head].id : 0, f->active.id,
+         f->active.id ? f->leaveAt : 0, f->arrived, f->passed, f->refused,
+         f->waitSum, f->waitMax, f->peak);
+  }
 }
 
 static void SendSnapshot(const Server *s, const Subscriber *sub) {
-  const Config *c = &s->model.cfg;
-  const Snapshot *view = &sub->snapshot;
-  ViewFrame v = {.type = SNAP_PART,
-                 .nonce = sub->nonce,
-                 .epoch = s->epoch,
-                 .sequence = view->sequence,
-                 .now = view->now,
-                 .request = sub->request,
-                 .count = 2 + 2 * view->count + c->phaseCount};
-  Part(s->fd, sub, &v, "META TIMING %u %u %u %u", c->tickMs, c->minGreen,
-       c->maxGreen, c->clearance);
-  for (unsigned i = 0; i < view->count; ++i) {
-    const Stream *f = &c->streams[i];
-    Part(s->fd, sub, &v, "META STREAM %u %s %u %u %u %u %u %" PRIu32, i,
-         f->name, (unsigned)f->kind, (unsigned)f->direction,
-         (unsigned)f->maneuver, f->capacity, f->crossingTicks, c->conflicts[i]);
-  }
-  for (unsigned i = 0; i < c->phaseCount; ++i)
-    Part(s->fd, sub, &v, "META PHASE %u %s %" PRIu32, i, c->phases[i].name,
-         c->phases[i].mask);
-  Part(s->fd, sub, &v, "STATE %u %u %u %u %" PRIu64 " %u", view->phase,
-       (unsigned)view->state, view->signals, view->active, view->passed,
-       (unsigned)view->stop);
-  for (unsigned i = 0; i < view->count; ++i) {
-    const FlowView *f = &view->flows[i];
-    Part(s->fd, sub, &v,
-         "FLOW %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
-         " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u",
-         i, f->queued, f->headId, f->activeId, f->leaveAt, f->arrived,
-         f->passed, f->refused, f->waitSum, f->waitMax, f->peak);
+  Message message = {.type = SNAP_PART,
+                     .nonce = sub->peer.nonce,
+                     .epoch = s->epoch,
+                     .request = sub->request,
+                     .body.view = {.sequence = sub->sequence,
+                                   .now = sub->time,
+                                   .count = sub->count}};
+  ViewFrame *v = &message.body.view;
+  for (; v->part < v->count; ++v->part) {
+    strcpy(v->text, sub->parts[v->part]);
+    (void)ProtocolSend(s->fd, &sub->peer.address, &message);
   }
 }
 
 static void Expire(Server *s, uint64_t now) {
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i)
-    if (s->subscribers[i].nonce && now >= s->subscribers[i].expires)
-      s->subscribers[i].nonce = 0;
+    if (s->subscribers[i].peer.nonce && now >= s->subscribers[i].expires)
+      s->subscribers[i].peer.nonce = 0;
 }
 
 static Subscriber *Watcher(Server *s, const struct sockaddr_in *address,
                            uint64_t nonce) {
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
     Subscriber *sub = &s->subscribers[i];
-    if (sub->nonce == nonce && NetSameAddress(&sub->address, address))
+    if (sub->peer.nonce == nonce && NetSameAddress(&sub->peer.address, address))
       return sub;
   }
   return NULL;
@@ -142,9 +158,9 @@ static Subscriber *Subscribe(Server *s, const struct sockaddr_in *address,
       return NULL;
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
     Subscriber *sub = &s->subscribers[i];
-    if (!sub->nonce) {
-      *sub = (Subscriber){
-          .address = *address, .nonce = nonce, .markAt = now + WATCH_HEARTBEAT};
+    if (!sub->peer.nonce) {
+      *sub = (Subscriber){.peer = {*address, nonce, 0},
+                          .markAt = now + WATCH_HEARTBEAT};
       return sub;
     }
   }
@@ -161,7 +177,7 @@ static void Watch(Server *s, const struct sockaddr_in *address,
     if (!sub || m->epoch != s->epoch)
       return;
     if (m->type == WATCH_BYE)
-      sub->nonce = 0;
+      sub->peer.nonce = 0;
     else
       sub->expires = now + WATCH_LEASE;
     return;
@@ -177,22 +193,23 @@ static void Watch(Server *s, const struct sockaddr_in *address,
   // продвинулась.
   if (m->request > sub->request) {
     sub->request = m->request;
-    ModelSnapshot(&s->model, &sub->snapshot);
+    Capture(sub, &s->model);
   }
   sub->snapshotAt = now + SNAP_INTERVAL;
   SendSnapshot(s, sub);
 }
 
 static uint64_t Mark(Server *s, uint64_t now, uint64_t deadline) {
-  ViewFrame v = {
-      .type = WATERMARK, .epoch = s->epoch, .sequence = s->model.sequence};
+  Message v = {.type = WATERMARK,
+               .epoch = s->epoch,
+               .body.view.sequence = s->model.sequence};
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
     Subscriber *sub = &s->subscribers[i];
-    if (!sub->nonce)
+    if (!sub->peer.nonce)
       continue;
     if (now >= sub->markAt) {
-      v.nonce = sub->nonce;
-      (void)ViewSend(s->fd, &sub->address, &v);
+      v.nonce = sub->peer.nonce;
+      (void)ProtocolSend(s->fd, &sub->peer.address, &v);
       sub->markAt = now + WATCH_HEARTBEAT;
     }
     if (sub->markAt < deadline)
@@ -208,58 +225,47 @@ static void Welcome(const Server *s, int fd, unsigned i) {
   const Stream *f = &c->streams[i];
   const Worker *w = &s->workers[i];
   Message reply = {.type = WELCOME,
-                   .nonce = w->nonce,
+                   .nonce = w->peer.nonce,
                    .epoch = s->epoch,
-                   .session = w->session,
+                   .session = w->peer.session,
                    .body.generator = {i, c->seed, f->rate, f->kind,
                                       c->emergencyRate, c->tickMs}};
-  (void)ProtocolSend(fd, &w->address, &reply);
-}
-
-static unsigned StreamIndex(const Config *c, const char *name) {
-  unsigned i = 0;
-  while (i < c->streamCount && strcmp(c->streams[i].name, name))
-    ++i;
-  return i;
+  (void)ProtocolSend(fd, &w->peer.address, &reply);
 }
 
 static void Register(Server *s, int fd, const struct sockaddr_in *address,
                      const Message *m, uint64_t now) {
   const Config *c = &s->model.cfg;
-  unsigned i = StreamIndex(c, m->body.stream);
-  Message reply = {
-      .type = REJECT, .nonce = m->nonce, .body.reason = UNKNOWN_STREAM};
-  if (i == c->streamCount) {
+  int i = ConfigStream(c, m->body.stream);
+  Worker *w = i < 0 ? NULL : &s->workers[i];
+  unsigned reason = 0;
+  if (!w)
+    reason = UNKNOWN_STREAM;
+  else if (w->disabled || w->retired == m->nonce)
+    reason = STREAM_DISABLED;
+  else if (w->peer.nonce && (w->peer.nonce != m->nonce ||
+                             !NetSameAddress(&w->peer.address, address)))
+    reason = STREAM_BUSY;
+  if (reason) {
+    Message reply = {.type = REJECT, .nonce = m->nonce, .body.reason = reason};
     (void)ProtocolSend(fd, address, &reply);
     return;
   }
-  Worker *w = &s->workers[i];
-  if (w->disabled || w->retired == m->nonce) {
-    reply.body.reason = STREAM_DISABLED;
-    (void)ProtocolSend(fd, address, &reply);
-    return;
-  }
-  if (w->nonce &&
-      (w->nonce != m->nonce || !NetSameAddress(&w->address, address))) {
-    reply.body.reason = STREAM_BUSY;
-    (void)ProtocolSend(fd, address, &reply);
-    return;
-  }
-  if (!w->nonce) {
+  if (!w->peer.nonce) {
     if (s->nextSession == UINT64_MAX) {
       s->failed = true;
       return;
     }
-    w->nonce = m->nonce;
-    w->address = *address;
-    w->session = ++s->nextSession;
+    w->peer.nonce = m->nonce;
+    w->peer.address = *address;
+    w->peer.session = ++s->nextSession;
   }
   if (s->started) {
-    Welcome(s, fd, i);
+    Welcome(s, fd, (unsigned)i);
     return;
   }
   for (unsigned j = 0; j < c->streamCount; ++j)
-    if (!s->workers[j].nonce)
+    if (!s->workers[j].peer.nonce)
       return;
   s->start = now;
   s->started = true;
@@ -272,12 +278,13 @@ static void Request(Server *s, int fd, const struct sockaddr_in *address,
   if (!s->started || m->epoch != s->epoch)
     return;
   unsigned i = 0;
-  while (i < s->model.cfg.streamCount && s->workers[i].session != m->session)
+  while (i < s->model.cfg.streamCount &&
+         s->workers[i].peer.session != m->session)
     ++i;
   if (i == s->model.cfg.streamCount)
     return;
   Worker *w = &s->workers[i];
-  if (!w->nonce || !NetSameAddress(&w->address, address))
+  if (!w->peer.nonce || !NetSameAddress(&w->peer.address, address))
     return;
   bool arrival = m->type == ARRIVE;
   MessageType replyType = arrival ? RESULT : PONG;
@@ -316,32 +323,6 @@ static bool PeerError(int error) {
          error == EPROTO || error == EACCES;
 }
 
-static bool Receive(Server *s, int fd) {
-  // Даже непрерывный входящий трафик регулярно уступает время модели.
-  for (unsigned i = 0; i < 32 && !interrupted && !s->failed && !s->model.stop;
-       ++i) {
-    Datagram packet;
-    NetResult result = NetReceive(fd, &packet);
-    if (result == NET_AGAIN)
-      break;
-    if (result == NET_ERROR)
-      return PeerError(errno);
-    Message m;
-    if (result != NET_OK || !ProtocolDecode(&m, packet.data, packet.size))
-      continue;
-    uint64_t now;
-    if (!NetNow(&now))
-      return false;
-    if (m.type == HELLO)
-      Register(s, fd, &packet.peer, &m, now);
-    else if (m.type == ARRIVE || m.type == PING)
-      Request(s, fd, &packet.peer, &m, now);
-    else if (m.type == WATCH || m.type == WATCH_KEEP || m.type == WATCH_BYE)
-      Watch(s, &packet.peer, &m, now);
-  }
-  return true;
-}
-
 static bool Append(ControlReply *reply, const char *format, ...) {
   size_t used = strlen(reply->text);
   va_list args;
@@ -357,16 +338,16 @@ static bool List(const Server *s, ControlReply *reply) {
   for (unsigned i = 0; i < s->model.cfg.streamCount; ++i) {
     const Worker *w = &s->workers[i];
     if (!Append(reply, " %s=%s", s->model.cfg.streams[i].name,
-                w->disabled  ? "off"
-                : w->session ? "active"
-                             : "idle"))
+                w->disabled       ? "off"
+                : w->peer.session ? "active"
+                                  : "idle"))
       return false;
   }
   if (!Append(reply, " | observers"))
     return false;
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i)
-    if (s->subscribers[i].nonce &&
-        !Append(reply, " %" PRIu64, s->subscribers[i].nonce))
+    if (s->subscribers[i].peer.nonce &&
+        !Append(reply, " %" PRIu64, s->subscribers[i].peer.nonce))
       return false;
   return true;
 }
@@ -374,12 +355,12 @@ static bool List(const Server *s, ControlReply *reply) {
 static bool Unwatch(Server *s, uint64_t nonce) {
   for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
     Subscriber *sub = &s->subscribers[i];
-    if (sub->nonce != nonce)
+    if (sub->peer.nonce != nonce)
       continue;
     Message message = {.type = UNSUB, .epoch = s->epoch, .nonce = nonce};
-    (void)ProtocolSend(s->fd, &sub->address, &message);
+    (void)ProtocolSend(s->fd, &sub->peer.address, &message);
     s->retiredWatch[s->retiredSlot++ % CONTROL_HISTORY] = nonce;
-    sub->nonce = 0;
+    sub->peer.nonce = 0;
     return true;
   }
   return false;
@@ -392,28 +373,24 @@ static void ApplyControl(Server *s, const ControlCommand *command,
       return;
     strcpy(reply->text, "Список клиентов не поместился в ответ");
   } else if (command->action == CTL_UNWATCH) {
-    if (Unwatch(s, command->nonce)) {
-      strcpy(reply->text, "Наблюдатель отключён");
-      return;
-    }
-    strcpy(reply->text, "Наблюдатель не найден");
+    reply->failed = !Unwatch(s, command->nonce);
+    strcpy(reply->text,
+           reply->failed ? "Наблюдатель не найден" : "Наблюдатель отключён");
+    return;
   } else {
-    unsigned i = StreamIndex(&s->model.cfg, command->stream);
-    if (i < s->model.cfg.streamCount) {
+    int i = ConfigStream(&s->model.cfg, command->stream);
+    if (i >= 0) {
       Worker *w = &s->workers[i];
-      if (command->action == CTL_OFF) {
-        if (w->session) {
-          Message message = {
-              .type = KICK, .epoch = s->epoch, .session = w->session};
-          (void)ProtocolSend(s->fd, &w->address, &message);
-          *w = (Worker){.retired = w->nonce};
-        }
-        w->disabled = true;
-        strcpy(reply->text, "Направление отключено");
-      } else {
-        w->disabled = false;
-        strcpy(reply->text, "Подключение направления разрешено");
+      bool disabled = command->action == CTL_OFF;
+      if (disabled && w->peer.session) {
+        Message message = {
+            .type = KICK, .epoch = s->epoch, .session = w->peer.session};
+        (void)ProtocolSend(s->fd, &w->peer.address, &message);
+        *w = (Worker){.retired = w->peer.nonce};
       }
+      w->disabled = disabled;
+      strcpy(reply->text, disabled ? "Направление отключено"
+                                   : "Подключение направления разрешено");
       return;
     }
     strcpy(reply->text, "Неизвестное направление");
@@ -421,34 +398,25 @@ static void ApplyControl(Server *s, const ControlCommand *command,
   reply->failed = true;
 }
 
-static bool ReceiveControl(Server *s, int fd) {
-  for (unsigned i = 0; i < 8 && !interrupted; ++i) {
-    Datagram packet;
-    NetResult result = NetReceive(fd, &packet);
-    if (result == NET_AGAIN)
-      break;
-    if (result == NET_ERROR)
-      return PeerError(errno);
-    ControlCommand command;
-    if (result != NET_OK ||
-        ntohl(packet.peer.sin_addr.s_addr) != UINT32_C(0x7f000001) ||
-        !ControlDecode(&command, &packet))
-      continue;
-    unsigned found = 0;
-    while (found < CONTROL_HISTORY &&
-           (s->commands[found].reply.request != command.request ||
-            !NetSameAddress(&s->commands[found].address, &packet.peer)))
-      ++found;
-    if (found == CONTROL_HISTORY) {
-      found = s->commandSlot++ % CONTROL_HISTORY;
-      AdminRecord *record = &s->commands[found];
-      *record = (AdminRecord){.address = packet.peer,
-                              .reply.request = command.request};
-      ApplyControl(s, &command, &record->reply);
-    }
-    (void)ControlRespond(fd, &packet.peer, &s->commands[found].reply);
+static void Control(Server *s, int fd, const struct sockaddr_in *address,
+                    const Message *command) {
+  if (command->type != ADMIN_REQUEST ||
+      ntohl(address->sin_addr.s_addr) != UINT32_C(0x7f000001))
+    return;
+  unsigned found = 0;
+  while (found < CONTROL_HISTORY &&
+         (s->commands[found].reply.request != command->request ||
+          !NetSameAddress(&s->commands[found].address, address)))
+    ++found;
+  if (found == CONTROL_HISTORY) {
+    found = s->commandSlot++ % CONTROL_HISTORY;
+    AdminRecord *record = &s->commands[found];
+    *record = (AdminRecord){
+        .address = *address,
+        .reply = {.type = ADMIN_REPLY, .request = command->request}};
+    ApplyControl(s, &command->body.command, &record->reply.body.control);
   }
-  return true;
+  (void)ProtocolSend(fd, address, &s->commands[found].reply);
 }
 
 static uint64_t ModelWakeAt(const Server *s) {
@@ -490,6 +458,60 @@ static bool SocketReady(int fd, short events) {
   return true;
 }
 
+static Peer *PeerAt(Server *s, unsigned i) {
+  return i < MAX_STREAMS ? &s->workers[i].peer
+                         : &s->subscribers[i - MAX_STREAMS].peer;
+}
+
+static void Acknowledge(Server *s, const struct sockaddr_in *address,
+                        const Message *reply) {
+  if (reply->type != STOP_ACK || reply->epoch != s->epoch)
+    return;
+  for (unsigned i = 0; i < MAX_STREAMS + MAX_OBSERVERS; ++i) {
+    Peer *p = PeerAt(s, i);
+    if (p->nonce == reply->nonce && p->session == reply->session &&
+        NetSameAddress(&p->address, address)) {
+      p->nonce = 0;
+      return;
+    }
+  }
+}
+
+static bool Receive(Server *s, int fd) {
+  bool draining = s->model.stop != RUNNING, admin = fd != s->fd;
+  // За один проход обрабатываем только ограниченную пачку пакетов.
+  for (unsigned i = 0; i < (admin ? 8u : 32u); ++i) {
+    if (!draining && (interrupted || s->failed || s->model.stop))
+      break;
+    Datagram packet;
+    NetResult result = NetReceive(fd, &packet);
+    if (result == NET_AGAIN)
+      break;
+    if (result == NET_ERROR)
+      return PeerError(errno);
+    Message message;
+    if (result != NET_OK || !ProtocolDecode(&message, packet.data, packet.size))
+      continue;
+    if (draining) {
+      Acknowledge(s, &packet.peer, &message);
+    } else if (admin) {
+      Control(s, fd, &packet.peer, &message);
+    } else {
+      uint64_t now;
+      if (!NetNow(&now))
+        return false;
+      if (message.type == HELLO)
+        Register(s, fd, &packet.peer, &message, now);
+      else if (message.type == ARRIVE || message.type == PING)
+        Request(s, fd, &packet.peer, &message, now);
+      else if (message.type == WATCH || message.type == WATCH_KEEP ||
+               message.type == WATCH_BYE)
+        Watch(s, &packet.peer, &message, now);
+    }
+  }
+  return true;
+}
+
 static bool Run(Server *s, int control) {
   struct pollfd ready[] = {{.fd = s->fd, .events = POLLIN},
                            {.fd = control, .events = POLLIN}};
@@ -508,48 +530,16 @@ static bool Run(Server *s, int control) {
       break;
     uint64_t deadline =
         s->started ? ModelWakeAt(s) : s->epoch + STARTUP_TIMEOUT;
-    int result = NetWait(ready, 2, Mark(s, now, deadline));
+    int result = NetWait(ready, 2, Mark(s, now, deadline), true);
     if (result < 0 && errno != EINTR)
       return false;
     if (result > 0) {
       if (!SocketReady(control, ready[1].revents) ||
-          ((ready[1].revents & POLLIN) && !ReceiveControl(s, control)))
+          ((ready[1].revents & POLLIN) && !Receive(s, control)))
         return false;
       if (!SocketReady(s->fd, ready[0].revents) ||
           ((ready[0].revents & POLLIN) && !Receive(s, s->fd)))
         return false;
-    }
-  }
-  return true;
-}
-
-typedef struct PendingStop {
-  const struct sockaddr_in *address;
-  uint64_t nonce, session;
-} PendingStop;
-
-static bool Acknowledge(Server *s, PendingStop *peers, unsigned count,
-                        unsigned *pending) {
-  for (unsigned n = 0; n < 32 && *pending; ++n) {
-    Datagram packet;
-    NetResult result = NetReceive(s->fd, &packet);
-    if (result == NET_AGAIN)
-      break;
-    if (result == NET_ERROR)
-      return PeerError(errno);
-    Message reply;
-    if (result != NET_OK || !ProtocolDecode(&reply, packet.data, packet.size) ||
-        reply.type != STOP_ACK || reply.epoch != s->epoch)
-      continue;
-    for (unsigned i = 0; i < count; ++i) {
-      PendingStop *p = &peers[i];
-      if (p->address && p->nonce == reply.nonce &&
-          p->session == reply.session &&
-          NetSameAddress(p->address, &packet.peer)) {
-        p->address = NULL;
-        --*pending;
-        break;
-      }
     }
   }
   return true;
@@ -560,50 +550,37 @@ static bool Drain(Server *s, StopNotice notice) {
   if (!NetNow(&now))
     return false;
   Expire(s, now);
-  PendingStop peers[MAX_STREAMS + MAX_OBSERVERS];
-  unsigned count = 0;
-  for (unsigned i = 0; i < s->model.cfg.streamCount; ++i) {
-    Worker *w = &s->workers[i];
-    if (w->session)
-      peers[count++] = (PendingStop){&w->address, w->nonce, w->session};
-  }
-  for (unsigned i = 0; i < MAX_OBSERVERS; ++i) {
-    Subscriber *sub = &s->subscribers[i];
-    if (sub->nonce)
-      peers[count++] = (PendingStop){&sub->address, sub->nonce, 0};
-  }
-
   uint64_t until = now + STOP_BUDGET, next = now;
-  unsigned pending = count;
   struct pollfd ready = {.fd = s->fd, .events = POLLIN};
-  while (pending) {
+  Message message = {
+      .type = STOP_NOTICE, .epoch = s->epoch, .body.stop = notice};
+  for (;;) {
     if (!NetNow(&now))
       return false;
     if (now >= until)
       return true;
     if (now >= next) {
-      for (unsigned i = 0; i < count; ++i) {
-        const PendingStop *p = &peers[i];
-        if (p->address) {
-          Message message = {.type = STOP_NOTICE,
-                             .epoch = s->epoch,
-                             .session = p->session,
-                             .nonce = p->nonce,
-                             .body.stop = notice};
-          (void)ProtocolSend(s->fd, p->address, &message);
-        }
+      bool pending = false;
+      for (unsigned i = 0; i < MAX_STREAMS + MAX_OBSERVERS; ++i) {
+        const Peer *p = PeerAt(s, i);
+        if (!p->nonce)
+          continue;
+        message.nonce = p->nonce;
+        message.session = p->session;
+        (void)ProtocolSend(s->fd, &p->address, &message);
+        pending = true;
       }
+      if (!pending)
+        return true;
       next = now + STOP_RETRY;
     }
-    int result = NetDrainWait(&ready, 1, next < until ? next : until);
+    int result = NetWait(&ready, 1, next < until ? next : until, false);
     if (result < 0 && errno != EINTR)
       return false;
-    if (result > 0 &&
-        (!SocketReady(s->fd, ready.revents) ||
-         ((ready.revents & POLLIN) && !Acknowledge(s, peers, count, &pending))))
+    if (result > 0 && (!SocketReady(s->fd, ready.revents) ||
+                       ((ready.revents & POLLIN) && !Receive(s, s->fd))))
       return false;
   }
-  return true;
 }
 
 int main(int argc, char **argv) {
@@ -664,11 +641,8 @@ int main(int argc, char **argv) {
     perror("Отправка STOP");
     ok = false;
   }
-  if (close(fd) < 0)
-    ok = false;
   if (control >= 0 && close(control) < 0)
     ok = false;
-  if (!OutputRestore(flags))
-    ok = false;
-  return ok ? StopStatus(notice.reason, notice.signo) : 1;
+  return NetConsoleClose(fd, flags,
+                         ok ? StopStatus(notice.reason, notice.signo) : 1);
 }

@@ -3,7 +3,7 @@ import re
 
 
 def verify(text, config):
-    records, streams, phases, conflicts = {}, {}, {}, {}
+    streams, phases, conflicts = {}, {}, {}
     settings = dict(min_green=4, max_green=10, clearance=2, tick_ms=1)
     for row in config.splitlines():
         t = row.split('#')[0].split()
@@ -17,31 +17,24 @@ def verify(text, config):
             conflicts[frozenset(t[1:3])] = int(t[3])
         elif len(t) == 2 and t[0] in settings:
             settings[t[0]] = int(t[1])
-    for line in text.splitlines():
-        if line.startswith('EVENT '):
-            _, seq, now, stream, message = line.split(' ', 4)
-            assert int(seq) not in records, line
-            records[int(seq)] = int(now), int(stream), message
-    assert records and sorted(records) == list(range(1, len(records) + 1))
     queues = {s: [] for s in streams}
     counts = {s: [0, 0, 0] for s in streams}
     active, arrivals, pedestrian = {}, {}, set()
     phase, state, since, cleared = set(), 'initial', 0, None
-    last_time, stopped, summary, total_wait, simultaneous = 0, False, None, 0, False
+    last_time, stopped, summary, total_wait = 0, False, None, 0
     tick = settings['tick_ms'] * 1000000
-    for seq in sorted(records):
-        now, stream, message = records[seq]
-        assert now >= last_time
+    events = [line for line in text.splitlines() if line.startswith('EVENT ')]
+    for expected, line in enumerate(events, 1):
+        _, seq, now, stream, message = line.split(' ', 4)
+        now, stream = int(now), int(stream)
+        assert int(seq) == expected and now >= last_time
         last_time = now
         event = message.split(':', 1)[0]
         fields = dict(re.findall(r'(\w+)=([^ ]+)', message))
         name, ident = fields.get('поток'), int(fields.get('id', '0'))
         if stopped:
             assert event in ('Итог потока', 'ИТОГО')
-        if name:
-            assert list(streams)[stream] == name
-        else:
-            assert stream == -1
+        assert (0 <= stream < len(streams) and list(streams)[stream] == name) if name else stream == -1
         if event == 'Начало фазы':
             assert not active and fields['имя'] in phases
             if cleared is not None:
@@ -50,11 +43,10 @@ def verify(text, config):
         elif event == 'Въезд закрыт':
             assert state == 'green' and now - since >= settings['min_green'] * tick
             state = 'drain'
-        elif event == 'Конец фазы':
+        elif event in ('Конец фазы', 'Интервал'):
             assert state == 'drain' and not active
-        elif event == 'Интервал':
-            assert state == 'drain' and not active
-            state, cleared = 'clearance', now
+            if event == 'Интервал':
+                state, cleared = 'clearance', now
         elif event == 'Сигналы':
             assert int(fields['маска']) == sum(1 << i for i, s in enumerate(streams)
                 if s in phase and state in ('green', 'drain'))
@@ -83,7 +75,6 @@ def verify(text, config):
             deadline = int(fields['срок'])
             assert deadline == now + streams[name]['crossing'] * tick
             active[name] = ident, deadline, now
-            simultaneous |= len(active) > 1
         elif event == 'Выход':
             saved, deadline, entered = active.pop(name)
             assert saved == ident and now >= deadline
@@ -104,7 +95,6 @@ def verify(text, config):
             assert int(fields['ожидают']) == sum(map(len, queues.values()))
             assert int(fields['в_зоне']) == len(active) and int(fields['ожидание']) == total_wait
             assert expected[0] == sum(expected[1:]) + sum(map(len, queues.values())) + len(active)
-            summary = dict(passed=expected[1], refused=expected[2], arrived=expected[0],
-                           simultaneous=simultaneous)
+            summary = dict(passed=expected[1], refused=expected[2], arrived=expected[0])
     assert stopped and summary is not None and not pedestrian
     return summary

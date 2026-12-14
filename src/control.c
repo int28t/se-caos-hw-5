@@ -7,11 +7,7 @@
 #define TIMEOUT (1500 * NS)
 
 static int Exchange(int fd, const struct sockaddr_in *server,
-                    ControlCommand *command) {
-  uint64_t start;
-  if (!NetNow(&start))
-    return -1;
-  command->request = (start ^ ((uint64_t)getpid() << 32)) | 1;
+                    const Message *command, uint64_t start) {
   uint64_t until = start + TIMEOUT, next = start;
   while (!interrupted) {
     uint64_t now;
@@ -22,7 +18,7 @@ static int Exchange(int fd, const struct sockaddr_in *server,
       return -1;
     }
     if (now >= next) {
-      if (ControlSend(fd, server, command) == NET_ERROR)
+      if (ProtocolSend(fd, server, command) == NET_ERROR)
         return -1;
       next = now + RETRY;
     }
@@ -31,43 +27,42 @@ static int Exchange(int fd, const struct sockaddr_in *server,
         NetReadPeer(fd, server, &packet, until < next ? until : next);
     if (received == NET_ERROR)
       return -1;
-    ControlReply reply;
-    if (received == NET_OK && ControlDecodeReply(&reply, &packet) &&
-        reply.request == command->request) {
-      int output = reply.failed ? STDERR_FILENO : STDOUT_FILENO;
-      if (!WriteText(output, reply.text) || !WriteText(output, "\n"))
+    Message reply;
+    if (received == NET_OK &&
+        ProtocolDecode(&reply, packet.data, packet.size) &&
+        reply.type == ADMIN_REPLY && reply.request == command->request) {
+      const ControlReply *result = &reply.body.control;
+      int output = result->failed ? STDERR_FILENO : STDOUT_FILENO;
+      if (!WriteText(output, result->text) || !WriteText(output, "\n"))
         return -1;
-      return reply.failed ? 1 : 0;
+      return result->failed ? 1 : 0;
     }
   }
   return 128 + (int)interrupted;
 }
 
 int main(int argc, char **argv) {
-  ControlCommand command = {0};
+  Message command = {.type = ADMIN_REQUEST};
   struct sockaddr_in server;
   if ((argc != 3 && argc != 4) ||
-      !ControlParse(&command, argv[2], argc == 4 ? argv[3] : NULL) ||
+      !ControlParse(&command.body.command, argv[2],
+                    argc == 4 ? argv[3] : NULL) ||
       !NetAddress(&server, "127.0.0.1", argv[1])) {
     fprintf(stderr, "Использование: crossroad_ctl PORT list | off STREAM | on "
                     "STREAM | unwatch ID\n");
     return 2;
   }
-  if (!NetSignals()) {
+  uint64_t start;
+  int flags;
+  int fd = NetConsole(&flags, &start, &command.request);
+  if (fd < 0) {
     perror("Инициализация управления");
     return 1;
   }
-  int fd = NetOpen(NULL);
-  if (fd < 0) {
-    perror("Открытие UDP-сокета");
-    return 1;
-  }
-  int status = Exchange(fd, &server, &command);
+  int status = Exchange(fd, &server, &command, start);
   if (status < 0) {
     perror("Команда управления");
     status = 1;
   }
-  if (close(fd) < 0 && !status)
-    status = 1;
-  return status;
+  return NetConsoleClose(fd, flags, status);
 }

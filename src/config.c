@@ -8,7 +8,7 @@ static int Index(const char *s, const char *const *names, unsigned count) {
       return (int)i;
   return -1;
 }
-static int StreamIndex(const Config *c, const char *s) {
+int ConfigStream(const Config *c, const char *s) {
   for (unsigned i = 0; i < c->streamCount; ++i)
     if (!strcmp(s, c->streams[i].name))
       return (int)i;
@@ -23,7 +23,7 @@ static bool Line(Config *c, char **t, unsigned count) {
     int kind = Index(t[2], kinds, 2), dir = Index(t[3], directions, 4);
     int turn = Index(t[4], maneuvers, 4);
     if (c->streamCount == MAX_STREAMS || !ValidName(t[1]) ||
-        StreamIndex(c, t[1]) >= 0 || kind < 0 || dir < 0 || turn < 0 ||
+        ConfigStream(c, t[1]) >= 0 || kind < 0 || dir < 0 || turn < 0 ||
         (kind == PEDESTRIAN) != (turn == WALK) ||
         !Number(t[5], MAX_QUEUE, &a) || !a || !Number(t[6], 1000, &b) || !b ||
         !Number(t[7], 1000, &n))
@@ -48,7 +48,7 @@ static bool Line(Config *c, char **t, unsigned count) {
     Phase p = {0};
     strcpy(p.name, t[1]);
     for (unsigned i = 2; i < count; ++i) {
-      int j = StreamIndex(c, t[i]);
+      int j = ConfigStream(c, t[i]);
       if (j < 0 || (p.mask & (1u << (unsigned)j)))
         return false;
       p.mask |= 1u << (unsigned)j;
@@ -57,16 +57,12 @@ static bool Line(Config *c, char **t, unsigned count) {
     return true;
   }
   if (!strcmp(t[0], "conflict") && count == 4) {
-    int i = StreamIndex(c, t[1]), j = StreamIndex(c, t[2]);
+    int i = ConfigStream(c, t[1]), j = ConfigStream(c, t[2]);
     if (i < 0 || j < 0 || !Number(t[3], 1, &n) || (i == j && !n))
       return false;
-    if (n) {
-      c->conflicts[i] |= 1u << (unsigned)j;
-      c->conflicts[j] |= 1u << (unsigned)i;
-    } else {
-      c->conflicts[i] &= ~(1u << (unsigned)j);
-      c->conflicts[j] &= ~(1u << (unsigned)i);
-    }
+    uint32_t left = 1u << (unsigned)j, right = 1u << (unsigned)i;
+    c->conflicts[i] = (c->conflicts[i] & ~left) | (n ? left : 0);
+    c->conflicts[j] = (c->conflicts[j] & ~right) | (n ? right : 0);
     return true;
   }
   if (count != 2)

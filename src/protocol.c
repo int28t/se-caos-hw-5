@@ -30,22 +30,9 @@ static const char *FrameHeader(const char *data, size_t size, char *text,
   return strcmp(Word(rest), "CR1") ? NULL : Word(rest);
 }
 
-static const char *const messageNames[] = {
-    [HELLO] = "HELLO",
-    [WELCOME] = "WELCOME",
-    [ARRIVE] = "ARRIVE",
-    [RESULT] = "RESULT",
-    [REJECT] = "REJECT",
-    [PING] = "PING",
-    [PONG] = "PONG",
-    [WATCH] = "WATCH",
-    [WATCH_KEEP] = "WATCH_KEEP",
-    [WATCH_BYE] = "WATCH_BYE",
-    [KICK] = "KICK",
-    [UNSUB] = "UNSUB",
-    [STOP_NOTICE] = "STOP",
-    [STOP_ACK] = "STOP_ACK",
-};
+#define CR1_NAME(symbol, wire) [symbol] = wire,
+static const char *const messageNames[] = {CR1_TYPES(CR1_NAME)};
+#undef CR1_NAME
 
 typedef struct MessageFields {
   char *next;
@@ -112,6 +99,72 @@ static bool StreamField(MessageFields *f, char name[NAME_SIZE]) {
   return true;
 }
 
+static bool LineText(const char *text, size_t size, size_t capacity) {
+  if (!size || size >= capacity || text[0] == ' ')
+    return false;
+  for (size_t i = 0; i < size; ++i)
+    if ((unsigned char)text[i] < ' ' || (unsigned char)text[i] == 127)
+      return false;
+  return true;
+}
+
+static bool Tail(MessageFields *f, char *text, size_t capacity) {
+  const char *source = f->reading ? f->next : text;
+  if (!source)
+    return false;
+  size_t length = strnlen(source, capacity);
+  if (!LineText(source, length, capacity))
+    return false;
+  if (!f->reading)
+    return AddField(f, text, length);
+  memcpy(text, source, length + 1);
+  f->next = NULL;
+  return true;
+}
+
+static const char *const actions[] = {"list", "off", "on", "unwatch"};
+
+static bool ControlFields(MessageFields *f, ControlCommand *command) {
+  if (f->reading) {
+    const char *action = Word(&f->next);
+    if (!action || !ControlParse(command, action, f->next))
+      return false;
+    f->next = NULL;
+    return true;
+  }
+  if ((unsigned)command->action >= sizeof(actions) / sizeof(*actions))
+    return false;
+  const char *action = actions[command->action];
+  return AddField(f, action, strlen(action)) &&
+         (command->action == CTL_LIST ||
+          (command->action == CTL_UNWATCH ? Id(f, &command->nonce)
+                                          : StreamField(f, command->stream)));
+}
+
+static bool ViewFields(MessageFields *f, Message *m) {
+  ViewFrame *v = &m->body.view;
+  if (!Id(f, &m->nonce) || !Id(f, &m->epoch) ||
+      !Field(f, &v->sequence, m->type == MODEL_EVENT, UINT64_MAX))
+    return false;
+  if (m->type == WATERMARK)
+    return true;
+  if (m->type == SNAP_PART) {
+    if (!Id(f, &m->request) || !Field(f, &v->now, 0, UINT64_MAX) ||
+        !SmallField(f, &v->part, 0, VIEW_PARTS - 1) ||
+        !SmallField(f, &v->count, v->part + 1, VIEW_PARTS))
+      return false;
+  } else {
+    if (!f->reading && (v->stream < -1 || v->stream >= MAX_STREAMS))
+      return false;
+    unsigned stream = f->reading ? 0 : (unsigned)(v->stream + 1);
+    if (!Field(f, &v->now, 0, UINT64_MAX) ||
+        !SmallField(f, &stream, 0, MAX_STREAMS))
+      return false;
+    v->stream = (int)stream - 1;
+  }
+  return Tail(f, v->text, sizeof(v->text));
+}
+
 static bool Transfer(MessageFields *f, Message *m) {
   GeneratorConfig *g = &m->body.generator;
   switch (m->type) {
@@ -166,6 +219,20 @@ static bool Transfer(MessageFields *f, Message *m) {
            (m->type == ARRIVE   ? Flag(f, &m->body.emergency)
             : m->type == RESULT ? Flag(f, &m->body.accepted)
                                 : true);
+  case SNAP_PART:
+  case MODEL_EVENT:
+  case WATERMARK:
+    return ViewFields(f, m);
+  case ADMIN_REQUEST:
+    return Id(f, &m->request) && ControlFields(f, &m->body.command);
+  case ADMIN_REPLY: {
+    uint64_t failed = f->reading ? 0 : m->body.control.failed;
+    if (!Id(f, &m->request) || !Field(f, &failed, 0, 1) ||
+        !Tail(f, m->body.control.text, sizeof(m->body.control.text)))
+      return false;
+    m->body.control.failed = failed != 0;
+    return true;
+  }
   }
   return false;
 }
@@ -217,166 +284,10 @@ NetResult ProtocolSend(int fd, const struct sockaddr_in *peer,
   return NetSend(fd, peer, data, size);
 }
 
-static bool LineText(const char *text, size_t size, size_t capacity) {
-  if (!size || size >= capacity || text[0] == ' ')
-    return false;
-  for (size_t i = 0; i < size; ++i)
-    if ((unsigned char)text[i] < ' ' || (unsigned char)text[i] == 127)
-      return false;
-  return true;
-}
-
-static bool CheckedText(const char *text, size_t capacity) {
-  const char *end = memchr(text, 0, capacity);
-  return end && LineText(text, (size_t)(end - text), capacity);
-}
-
-static NetResult SendLine(int fd, const struct sockaddr_in *peer,
-                          const char *text, int length) {
-  if (length > 0 && length < NET_DATAGRAM_SIZE)
-    return NetSend(fd, peer, text, (size_t)length);
-  errno = EINVAL;
-  return NET_ERROR;
-}
-
-static bool ViewValid(const ViewFrame *v) {
-  if (!v->nonce || !v->epoch)
-    return false;
-  switch (v->type) {
-  case SNAP_PART:
-    return v->request && v->part < v->count && v->count <= VIEW_PARTS;
-  case MODEL_EVENT:
-    return v->sequence && v->stream >= -1 && v->stream < MAX_STREAMS;
-  case WATERMARK:
-    return true;
-  }
-  return false;
-}
-
-NetResult ViewSend(int fd, const struct sockaddr_in *peer, const ViewFrame *v) {
-  char text[NET_DATAGRAM_SIZE];
-  int n = -1;
-  if (ViewValid(v) &&
-      (v->type == WATERMARK || CheckedText(v->text, sizeof(v->text)))) {
-    switch (v->type) {
-    case SNAP_PART:
-      n = snprintf(text, sizeof(text),
-                   "CR1 SNAP %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
-                   " %" PRIu64 " %u %u %s",
-                   v->nonce, v->epoch, v->sequence, v->request, v->now, v->part,
-                   v->count, v->text);
-      break;
-    case MODEL_EVENT:
-      n = snprintf(text, sizeof(text),
-                   "CR1 EVENT %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
-                   " %u %s",
-                   v->nonce, v->epoch, v->sequence, v->now,
-                   (unsigned)(v->stream + 1), v->text);
-      break;
-    case WATERMARK:
-      n = snprintf(text, sizeof(text),
-                   "CR1 MARK %" PRIu64 " %" PRIu64 " %" PRIu64, v->nonce,
-                   v->epoch, v->sequence);
-      break;
-    }
-  }
-  return SendLine(fd, peer, text, n);
-}
-
-bool ViewDecode(ViewFrame *v, const char *data, size_t size) {
-  char text[NET_DATAGRAM_SIZE + 1], *rest;
-  const char *kind = FrameHeader(data, size, text, &rest);
-  if (!kind)
-    return false;
-  ViewFrame parsed = {0};
-  if (!ReadNumber(&rest, UINT64_MAX, &parsed.nonce) ||
-      !ReadNumber(&rest, UINT64_MAX, &parsed.epoch) ||
-      !ReadNumber(&rest, UINT64_MAX, &parsed.sequence))
-    return false;
-  uint64_t part, count;
-  if (!strcmp(kind, "SNAP")) {
-    parsed.type = SNAP_PART;
-    if (!ReadNumber(&rest, UINT64_MAX, &parsed.request) ||
-        !ReadNumber(&rest, UINT64_MAX, &parsed.now) ||
-        !ReadNumber(&rest, VIEW_PARTS - 1, &part) ||
-        !ReadNumber(&rest, VIEW_PARTS, &count))
-      return false;
-    parsed.part = (unsigned)part;
-    parsed.count = (unsigned)count;
-  } else if (!strcmp(kind, "EVENT")) {
-    parsed.type = MODEL_EVENT;
-    if (!ReadNumber(&rest, UINT64_MAX, &parsed.now) ||
-        !ReadNumber(&rest, MAX_STREAMS, &part))
-      return false;
-    parsed.stream = (int)part - 1;
-  } else if (!strcmp(kind, "MARK") && !rest) {
-    parsed.type = WATERMARK;
-  } else {
-    return false;
-  }
-  if (parsed.type != WATERMARK) {
-    if (!rest || !LineText(rest, strlen(rest), sizeof(parsed.text)))
-      return false;
-    strcpy(parsed.text, rest);
-  }
-  if (!ViewValid(&parsed))
-    return false;
-  *v = parsed;
-  return true;
-}
-
 bool EventLine(char *line, size_t capacity, const ViewFrame *v) {
   int n = snprintf(line, capacity, "EVENT %" PRIu64 " %" PRIu64 " %d %s\n",
                    v->sequence, v->now, v->stream, v->text);
   return n > 0 && (size_t)n < capacity;
-}
-
-NetResult ControlSend(int fd, const struct sockaddr_in *peer,
-                      const ControlCommand *command) {
-  char text[NET_DATAGRAM_SIZE];
-  int n = -1;
-  if (command->request) {
-    switch (command->action) {
-    case CTL_LIST:
-      n = snprintf(text, sizeof(text), "CR1 CTL %" PRIu64 " list",
-                   command->request);
-      break;
-    case CTL_OFF:
-    case CTL_ON:
-      if (memchr(command->stream, 0, sizeof(command->stream)) &&
-          ValidName(command->stream))
-        n = snprintf(
-            text, sizeof(text), "CR1 CTL %" PRIu64 " %s %s", command->request,
-            command->action == CTL_OFF ? "off" : "on", command->stream);
-      break;
-    case CTL_UNWATCH:
-      if (command->nonce)
-        n = snprintf(text, sizeof(text), "CR1 CTL %" PRIu64 " unwatch %" PRIu64,
-                     command->request, command->nonce);
-      break;
-    }
-  }
-  return SendLine(fd, peer, text, n);
-}
-
-NetResult ControlRespond(int fd, const struct sockaddr_in *peer,
-                         const ControlReply *reply) {
-  char text[NET_DATAGRAM_SIZE];
-  int n = -1;
-  if (reply->request && CheckedText(reply->text, sizeof(reply->text)))
-    n = snprintf(text, sizeof(text), "CR1 CTL_RESULT %" PRIu64 " %u %s",
-                 reply->request, (unsigned)reply->failed, reply->text);
-  return SendLine(fd, peer, text, n);
-}
-
-static char *ControlHeader(const Datagram *packet, const char *type, char *text,
-                           uint64_t *request) {
-  char *rest;
-  const char *kind = FrameHeader(packet->data, packet->size, text, &rest);
-  if (!kind || strcmp(kind, type) || !ReadNumber(&rest, UINT64_MAX, request) ||
-      !*request)
-    return NULL;
-  return rest;
 }
 
 bool ControlParse(ControlCommand *command, const char *action,
@@ -393,30 +304,5 @@ bool ControlParse(ControlCommand *command, const char *action,
   } else {
     return false;
   }
-  return true;
-}
-
-bool ControlDecode(ControlCommand *command, const Datagram *packet) {
-  char text[NET_DATAGRAM_SIZE + 1];
-  ControlCommand parsed = {0};
-  char *rest = ControlHeader(packet, "CTL", text, &parsed.request);
-  const char *action = Word(&rest);
-  if (!action || !ControlParse(&parsed, action, rest))
-    return false;
-  *command = parsed;
-  return true;
-}
-
-bool ControlDecodeReply(ControlReply *reply, const Datagram *packet) {
-  char text[NET_DATAGRAM_SIZE + 1];
-  ControlReply parsed = {0};
-  char *rest = ControlHeader(packet, "CTL_RESULT", text, &parsed.request);
-  uint64_t failed;
-  if (!ReadNumber(&rest, 1, &failed) || !rest ||
-      !LineText(rest, strlen(rest), sizeof(parsed.text)))
-    return false;
-  parsed.failed = failed != 0;
-  strcpy(parsed.text, rest);
-  *reply = parsed;
   return true;
 }

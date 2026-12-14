@@ -6,7 +6,7 @@
 #define STOP_RETRY (100 * NS)
 #define STOP_BUDGET (1000 * NS)
 
-typedef bool (*ShutdownPacket)(void *context, const Datagram *packet,
+typedef bool (*ShutdownPacket)(void *context, const Message *message,
                                uint64_t now);
 
 // Подтверждаем повторный STOP в пределах одного общего срока клиента.

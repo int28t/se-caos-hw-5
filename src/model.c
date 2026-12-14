@@ -226,27 +226,3 @@ void ModelAdvance(Model *m, uint64_t now) {
     m->display = m->now > UINT64_MAX - delay ? UINT64_MAX : m->now + delay;
   }
 }
-void ModelSnapshot(const Model *m, Snapshot *s) {
-  *s = (Snapshot){.sequence = m->sequence,
-                  .now = m->now,
-                  .passed = m->passed,
-                  .phase = m->phase,
-                  .signals = m->signals,
-                  .active = m->active,
-                  .count = m->cfg.streamCount,
-                  .state = m->state,
-                  .stop = m->stop};
-  for (unsigned i = 0; i < m->cfg.streamCount; ++i) {
-    const Flow *f = &m->flows[i];
-    s->flows[i] = (FlowView){.headId = f->count ? f->queue[f->head].id : 0,
-                             .activeId = f->active.id,
-                             .leaveAt = f->active.id ? f->leaveAt : 0,
-                             .arrived = f->arrived,
-                             .passed = f->passed,
-                             .refused = f->refused,
-                             .waitSum = f->waitSum,
-                             .waitMax = f->waitMax,
-                             .queued = f->count,
-                             .peak = f->peak};
-  }
-}

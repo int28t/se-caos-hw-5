@@ -160,27 +160,13 @@ int main(int argc, char **argv) {
     return 2;
   }
   Client client = {.request.type = HELLO, .pending = true};
-  if (!NetSignals() || !NetNow(&client.lastReply)) {
+  int flags;
+  int fd = NetConsole(&flags, &client.lastReply, &client.request.nonce);
+  if (fd < 0) {
     perror("Инициализация клиента");
     return 1;
   }
-  client.request.nonce = (client.lastReply ^ ((uint64_t)getpid() << 32)) | 1;
   strcpy(client.request.body.stream, argv[3]);
-  int fd = NetOpen(NULL);
-  if (fd < 0) {
-    perror("Открытие UDP-сокета");
-    return 1;
-  }
-  int flags = OutputNonblocking();
-  if (flags < 0) {
-    perror("stdout");
-    (void)close(fd);
-    return 1;
-  }
   int status = Run(&client, fd, &address, argv[3]);
-  if (close(fd) < 0 && !status)
-    status = 1;
-  if (!OutputRestore(flags) && !status)
-    status = 1;
-  return status;
+  return NetConsoleClose(fd, flags, status);
 }

@@ -62,30 +62,17 @@ typedef struct Model {
   State state;
   Stop stop;
 } Model;
-typedef struct FlowView {
-  uint64_t headId, activeId, leaveAt, arrived, passed, refused, waitSum,
-      waitMax;
-  unsigned queued, peak;
-} FlowView;
-typedef struct Snapshot {
-  uint64_t sequence, now, passed;
-  unsigned phase, signals, active, count;
-  State state;
-  Stop stop;
-  FlowView flows[MAX_STREAMS];
-} Snapshot;
-
 bool ValidName(const char *text);
 bool Number(const char *text, uint64_t limit, uint64_t *value);
 bool WriteText(int fd, const char *text);
 int OutputNonblocking(void);
 bool OutputRestore(int flags);
 bool ReadText(const char *path, char *text, size_t capacity);
+int ConfigStream(const Config *c, const char *name);
 bool ConfigLoad(Config *cfg, const char *path);
 // cfg должна пройти ConfigLoad; временем владеет вызывающий сервер.
 void ModelInit(Model *m, const Config *cfg, EventCallback event, void *context);
 bool ModelArrive(Model *m, unsigned stream, bool emergency, uint64_t now);
 void ModelAdvance(Model *m, uint64_t now);
 void ModelStop(Model *m, Stop reason, unsigned signo);
-void ModelSnapshot(const Model *m, Snapshot *snapshot);
 #endif

@@ -26,6 +26,28 @@ bool NetSignals(void) {
   return sigaction(SIGPIPE, &action, NULL) == 0;
 }
 
+int NetConsole(int *flags, uint64_t *now, uint64_t *nonce) {
+  if (!NetSignals() || !NetNow(now))
+    return -1;
+  int fd = NetOpen(NULL);
+  if (fd < 0)
+    return -1;
+  *flags = OutputNonblocking();
+  if (*flags < 0) {
+    int error = errno;
+    (void)close(fd);
+    errno = error;
+    return -1;
+  }
+  *nonce = (*now ^ ((uint64_t)getpid() << 32)) | 1;
+  return fd;
+}
+
+int NetConsoleClose(int fd, int flags, int status) {
+  bool closed = close(fd) == 0, restored = OutputRestore(flags);
+  return (closed && restored) || status ? status : 1;
+}
+
 bool NetAddress(struct sockaddr_in *address, const char *ip, const char *port) {
   uint64_t number;
   struct sockaddr_in a = {.sin_family = AF_INET};
@@ -113,8 +135,8 @@ bool NetNow(uint64_t *now) {
   return true;
 }
 
-static int Wait(struct pollfd *fds, nfds_t count, uint64_t deadline,
-                bool interruptible) {
+int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline,
+            bool interruptible) {
   for (;;) {
     if (interruptible && interrupted) {
       errno = EINTR;
@@ -133,23 +155,15 @@ static int Wait(struct pollfd *fds, nfds_t count, uint64_t deadline,
   }
 }
 
-int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
-  return Wait(fds, count, deadline, true);
-}
-
-int NetDrainWait(struct pollfd *fds, nfds_t count, uint64_t deadline) {
-  return Wait(fds, count, deadline, false);
-}
-
 NetResult NetReadPeer(int fd, const struct sockaddr_in *peer, Datagram *packet,
                       uint64_t deadline) {
   struct pollfd ready = {.fd = fd, .events = POLLIN};
-  int result = NetWait(&ready, 1, deadline);
+  int result = NetWait(&ready, 1, deadline, true);
   if (result < 0)
     return errno == EINTR ? NET_AGAIN : NET_ERROR;
   if (!result)
     return NET_AGAIN;
-  if (ready.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+  if (!(ready.revents & POLLIN)) {
     errno = EIO;
     return NET_ERROR;
   }
