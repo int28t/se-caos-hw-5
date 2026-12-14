@@ -8,6 +8,20 @@
 #include <time.h>
 #include <unistd.h>
 
+volatile sig_atomic_t interrupted;
+
+static void Signal(int number) { interrupted = number; }
+
+bool NetSignals(void) {
+  struct sigaction action = {.sa_handler = Signal};
+  if (sigemptyset(&action.sa_mask) < 0 ||
+      sigaction(SIGINT, &action, NULL) < 0 ||
+      sigaction(SIGTERM, &action, NULL) < 0)
+    return false;
+  action.sa_handler = SIG_IGN;
+  return sigaction(SIGPIPE, &action, NULL) == 0;
+}
+
 bool NetAddress(struct sockaddr_in *address, const char *ip, const char *port) {
   uint64_t number;
   struct sockaddr_in a = {.sin_family = AF_INET};

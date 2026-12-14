@@ -3,6 +3,7 @@
 
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,6 +27,8 @@ NetResult NetSend(int fd, const struct sockaddr_in *peer, const char *data,
 // NET_DROPPED означает, что пустая или усечённая датаграмма уже снята с сокета.
 NetResult NetReceive(int fd, Datagram *packet);
 bool NetNow(uint64_t *now);
+extern volatile sig_atomic_t interrupted;
+bool NetSignals(void);
 // Срок в наносекундах монотонных часов. EINTR возвращается вызывающему циклу.
 int NetWait(struct pollfd *fds, nfds_t count, uint64_t deadline);
 

@@ -26,9 +26,27 @@ int main(void) {
   Message hello = {.type = HELLO, .nonce = 37, .body.stream = "North_1-Right"};
   Message result = RoundTrip(hello, "CR1 HELLO 37 North_1-Right");
   CHECK(strcmp(result.body.stream, hello.body.stream) == 0);
+  result = RoundTrip((Message){.type = WELCOME,
+                               .nonce = 37,
+                               .epoch = 14,
+                               .session = 2,
+                               .body.generator = {1, 39, 1000, CAR, 200, 20}},
+                     "CR1 WELCOME 37 14 2 1 39 1000 0 200 20");
+  CHECK(result.body.generator.index == 1 && result.body.generator.seed == 39 &&
+        result.body.generator.rate == 1000 &&
+        result.body.generator.kind == CAR &&
+        result.body.generator.emergencyRate == 200 &&
+        result.body.generator.tickMs == 20);
+  result = RoundTrip(
+      (Message){.type = REJECT, .nonce = 37, .body.reason = STREAM_BUSY},
+      "CR1 REJECT 37 2");
+  CHECK(result.body.reason == STREAM_BUSY);
   (void)RoundTrip(
-      (Message){.type = WELCOME, .nonce = 37, .epoch = 14, .session = 2},
-      "CR1 WELCOME 37 14 2");
+      (Message){.type = PING, .epoch = 14, .session = 2, .request = 5},
+      "CR1 PING 14 2 5");
+  (void)RoundTrip(
+      (Message){.type = PONG, .epoch = 14, .session = 2, .request = 5},
+      "CR1 PONG 14 2 5");
   result = RoundTrip((Message){.type = ARRIVE,
                                .epoch = 14,
                                .session = 2,
@@ -55,8 +73,12 @@ int main(void) {
                        " CR1 HELLO 1 A",
                        "CR1 HELLO 1 A ",
                        "CR1 HELLO 1 A\n",
-                       "CR1 WELCOME 1 0 2",
-                       "CR1 WELCOME 1 2 0",
+                       "CR1 WELCOME 1 0 2 1 39 1000 0 200 20",
+                       "CR1 WELCOME 1 2 0 1 39 1000 0 200 20",
+                       "CR1 WELCOME 1 2 3 1 39 1001 0 200 20",
+                       "CR1 WELCOME 1 2 3 1 39 1000 0 200 0",
+                       "CR1 REJECT 1 3",
+                       "CR1 PING 1 2 0",
                        "CR1 ARRIVE 1 2 0 1",
                        "CR1 ARRIVE 1 2 3 2",
                        "CR1 ARRIVE 1 2 3 01",
